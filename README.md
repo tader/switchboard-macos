@@ -63,6 +63,8 @@ Settings → Updates → Server follows **Stable (recommended)** by default. Cho
 
 Backups and the owner-only `journal.json`, `history/` and `last-success.json` are in your updater folder; **Show Logs** opens that folder. Keep independent off-device backups of the entire data folder and updater folder while stopped. Include `secret.key`, the database, installed extensions, extension state and browser profiles together. Snapshots contain credentials; keep them private and leave room for full copies.
 
+After a Settings update starts successfully, Switchboard can reclaim obsolete updater-owned snapshots and releases once the supervisor has stopped. Cleanup can resume on the next launch. The updater folder's `last-success.json` identifies the retained previous runtime and its matching pre-update snapshot. Older snapshots without verifiable ownership are preserved.
+
 Before normal operation opens, startup failure automatically restores the complete snapshot and previous runtime. After opening, automatic restoration is disabled because it could discard new writes or repeat external actions. If Settings shows `recovery-required`, stop the app and preserve both current folders before making a recovery decision. The journal identifies the matching previous runtime and snapshot. Restore a complete snapshot to a new data folder, then select that folder while stopped; retain the failed data and original journal. Select a compatible runtime using the recorded `current.json` release pointer only as an explicit owner recovery step, and archive the active journal after recording that decision. Never combine a database with another snapshot's encryption key. External effects cannot be undone by restoring local files.
 
 ## App updates

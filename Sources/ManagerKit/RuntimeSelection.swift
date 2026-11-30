@@ -19,8 +19,16 @@ final class RuntimeSelection {
         let fd = open(file.deletingLastPathComponent().path, O_RDONLY); if fd >= 0 { defer { close(fd) }; _ = fsync(fd) }
     }
     struct Retention: Codable {
+        let release: String
         let previous: String?
         let backup: String?
+        var coreJob: String?
+        var started = false
+        var plan: [Artifact]?
+    }
+    struct Artifact: Codable {
+        let path: String
+        let inode: UInt64
     }
     struct Pending: Codable {
         let runtime: String
@@ -28,60 +36,164 @@ final class RuntimeSelection {
         var retention: Retention?
     }
 
-    private static func prune(state: URL, active: String, retention: Retention) {
-        let fm = FileManager.default
-        let log = Logger(subsystem: "Switchboard", category: "RuntimeRetention")
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        let keptReleases = [active, retention.previous].compactMap { $0 }.map {
-            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+    private static let log = Logger(subsystem: "Switchboard", category: "RuntimeRetention")
+    private static let terminal = ["succeeded", "rolled-back", "failed", "cancelled"]
+    private static let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+
+    private static func read<T: Decodable>(_ type: T.Type, at url: URL) throws -> T? {
+        do { return try JSONDecoder().decode(type, from: Data(contentsOf: url)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    private static func retentionFile(_ state: URL) -> URL {
+        state.appendingPathComponent("runtime-retention.json")
+    }
+
+    private static func realDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink != true
+    }
+
+    private static func regularFile(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true
+    }
+
+    private static func inode(_ url: URL) throws -> UInt64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let number = attributes[.systemFileNumber] as? NSNumber else {
+            throw ManagerError.invalid("Could not identify updater artifact.")
         }
-        func pruneDirectory(_ name: String, obsolete: (URL) -> Bool) {
-            let root = state.appendingPathComponent(name)
-            do {
-                let attributes = try root.resourceValues(forKeys: keys)
-                guard attributes.isDirectory == true, attributes.isSymbolicLink != true else { return }
-                for child in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) {
-                    do {
-                        let attributes = try child.resourceValues(forKeys: keys)
-                        if attributes.isDirectory == true, attributes.isSymbolicLink != true, obsolete(child) {
-                            try fm.removeItem(at: child)
-                        }
-                    } catch {
-                        log.error("Could not prune an obsolete updater artifact: \(error.localizedDescription, privacy: .private)")
+        return number.uint64Value
+    }
+
+    private static func ownershipFile(_ state: URL, _ backup: URL) -> URL {
+        state.appendingPathComponent("snapshot-ownership").appendingPathComponent(backup.lastPathComponent + ".json")
+    }
+
+    private static func recordSnapshot(_ backup: URL, in state: URL) throws {
+        let marker = ownershipFile(state, backup)
+        let folder = marker.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard realDirectory(folder) else { throw ManagerError.invalid("Invalid snapshot ownership folder.") }
+        try atomic(["inode": inode(backup)], to: marker)
+    }
+
+    private struct CoreJob: Decodable {
+        struct Job: Decodable { let id: String }
+        let job: Job?
+        let phase: String
+        let backup: String?
+    }
+
+    private static func ownedBackup(_ child: URL, state: URL) -> Bool {
+        let name = child.lastPathComponent
+        if name.hasPrefix("native-"), UUID(uuidString: String(name.dropFirst(7))) != nil {
+            let marker = ownershipFile(state, child)
+            guard realDirectory(marker.deletingLastPathComponent()),
+                  regularFile(marker), let record = try? read([String: UInt64].self, at: marker),
+                  let identity = try? inode(child) else { return false }
+            return record["inode"] == identity
+        }
+        let historyFile = state.appendingPathComponent("history/\(name).json")
+        guard name.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+              realDirectory(state.appendingPathComponent("history")),
+              regularFile(historyFile), let history = try? read(CoreJob.self, at: historyFile),
+              let backup = history.backup else { return false }
+        return history.job?.id == name && terminal.contains(history.phase)
+            && (try? Settings.canonical(backup)) == (try? Settings.canonical(child.path))
+    }
+
+    private static func ownedRelease(_ child: URL) -> Bool {
+        let metadata = child.appendingPathComponent("runtime.json")
+        guard regularFile(child.appendingPathComponent(".prepared")), regularFile(metadata),
+              let manifest = try? read(RuntimeManifest.self, at: metadata),
+              (try? manifest.validate(version: manifest.version, revision: manifest.revision,
+                                      arch: manifest.arch)) != nil else { return false }
+        let name = child.lastPathComponent
+        let prefix = "\(manifest.revision)-\(manifest.arch)-"
+        return name == manifest.revision
+            || (name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil)
+    }
+
+    static func confirmStartup(settings: Settings, runtime: String) {
+        let state = URL(fileURLWithPath: settings.statePath)
+        let file = retentionFile(state)
+        do {
+            guard var retention = try read(Retention.self, at: file),
+                  retention.release == runtime, !retention.started,
+                  try selectedRuntime(settings) == runtime else { return }
+            // The running child holds the controller lease. Only record readiness here.
+            retention.started = true
+            try atomic(retention, to: file)
+        } catch {
+            log.error("Could not record updater startup: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    static func finishRetention(settings: Settings, remove: (URL) throws -> Void = FileManager.default.removeItem(at:)) {
+        let state = URL(fileURLWithPath: settings.statePath)
+        let file = retentionFile(state)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: file.path) else { return }
+        do {
+            let ownership = RuntimeSelection()
+            try ownership.acquire(state.appendingPathComponent("controller-lease.db"))
+            defer { withExtendedLifetime(ownership) {} }
+            guard var retention = try read(Retention.self, at: file), retention.started,
+                  try selectedRuntime(settings) == retention.release,
+                  let previous = retention.previous, let backup = retention.backup,
+                  realDirectory(URL(fileURLWithPath: retention.release)),
+                  realDirectory(URL(fileURLWithPath: previous)), realDirectory(URL(fileURLWithPath: backup)),
+                  realDirectory(URL(fileURLWithPath: settings.dataPath)) else { return }
+            try ownership.acquire(URL(fileURLWithPath: settings.dataPath).appendingPathComponent(".server-lease.db"))
+            let journal = state.appendingPathComponent("journal.json")
+            let record = try read(CoreJob.self, at: journal)
+            guard record?.job?.id == retention.coreJob,
+                  record.map({ terminal.contains($0.phase) }) ?? true else { return }
+
+            // Both controllers document this file as the current rollback pair.
+            try atomic(["jobId": URL(fileURLWithPath: backup).lastPathComponent,
+                        "release": retention.release, "previous": previous, "backup": backup],
+                       to: state.appendingPathComponent("last-success.json"))
+            let kept = [retention.release, previous, backup].map {
+                URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+            }
+            func isKept(_ url: URL) -> Bool {
+                let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+                return kept.contains { $0 == path || $0.hasPrefix(path + "/") }
+            }
+            if retention.plan == nil {
+                var plan: [Artifact] = []
+                for name in ["backups", "releases"] {
+                    let root = state.appendingPathComponent(name)
+                    guard realDirectory(root) else { continue }
+                    for child in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) {
+                        guard realDirectory(child) else { continue }
+                        guard !isKept(child),
+                              name == "backups" ? ownedBackup(child, state: state) : ownedRelease(child) else { continue }
+                        plan.append(Artifact(path: name + "/" + child.lastPathComponent, inode: try inode(child)))
                     }
                 }
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-                // There are no artifacts in this category yet.
-            } catch {
-                log.error("Could not enumerate updater artifacts: \(error.localizedDescription, privacy: .private)")
+                retention.plan = plan
+                try atomic(retention, to: file)
             }
-        }
-        pruneDirectory("backups") { child in
-            let name = child.lastPathComponent
-            guard name != retention.backup else { return false }
-            if name.hasPrefix("native-"), UUID(uuidString: String(name.dropFirst(7))) != nil { return true }
-            // The older core updater used bare job IDs for automatic snapshots.
-            guard name.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else { return false }
-            return ["switchboard.db", "hub.db"].contains { database in
-                guard let attributes = try? child.appendingPathComponent(database).resourceValues(forKeys: keys) else { return false }
-                return attributes.isRegularFile == true && attributes.isSymbolicLink != true
+            for artifact in retention.plan ?? [] {
+                let parts = artifact.path.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, ["backups", "releases"].contains(parts[0]),
+                      !["", ".", ".."].contains(parts[1]) else { continue }
+                let target = state.appendingPathComponent(artifact.path)
+                guard realDirectory(target.deletingLastPathComponent()), realDirectory(target),
+                      !isKept(target), try inode(target) == artifact.inode else { continue }
+                try remove(target)
+                let marker = ownershipFile(state, target)
+                if parts[0] == "backups", realDirectory(marker.deletingLastPathComponent()) {
+                    try? fm.removeItem(at: marker)
+                }
             }
-        }
-        pruneDirectory("releases") { child in
-            let path = child.resolvingSymlinksInPath().standardizedFileURL.path
-            guard !keptReleases.contains(where: { $0 == path || $0.hasPrefix(path + "/") }),
-                  let marker = try? child.appendingPathComponent(".prepared").resourceValues(forKeys: keys),
-                  marker.isRegularFile == true, marker.isSymbolicLink != true,
-                  let metadata = try? child.appendingPathComponent("runtime.json").resourceValues(forKeys: keys),
-                  metadata.isRegularFile == true, metadata.isSymbolicLink != true,
-                  let bytes = try? Data(contentsOf: child.appendingPathComponent("runtime.json")),
-                  let manifest = try? JSONDecoder().decode(RuntimeManifest.self, from: bytes),
-                  (try? manifest.validate(version: manifest.version, revision: manifest.revision,
-                                          arch: manifest.arch)) != nil else { return false }
-            let name = child.lastPathComponent
-            let prefix = "\(manifest.revision)-\(manifest.arch)-"
-            return name == manifest.revision
-                || (name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil)
+            try fm.removeItem(at: file)
+        } catch {
+            log.error("Could not finish updater retention: \(error.localizedDescription, privacy: .private)")
         }
     }
     static func selectedRuntime(_ settings: Settings) throws -> String? {
@@ -138,10 +250,8 @@ final class RuntimeSelection {
         if try !supportsPreviews(pending.runtime) { try retirePreviews(settings) }
         try atomic(["release": pending.runtime], to: state.appendingPathComponent("current.json"))
         try pending.settings.save(settingsURL); settings = pending.settings
+        if let retention = pending.retention { try atomic(retention, to: retentionFile(state)) }
         try FileManager.default.removeItem(at: journal)
-        if let retention = pending.retention {
-            prune(state: state, active: pending.runtime, retention: retention)
-        }
     }
     /// The SQLite leases are authoritative; lock-file PIDs can be stale or reused.
     /// Explicit recovery archives only advisory metadata and never signals a PID.
@@ -170,14 +280,15 @@ final class RuntimeSelection {
         let fm = FileManager.default, state = URL(fileURLWithPath: settings.statePath), data = URL(fileURLWithPath: settings.dataPath)
         try acquire(state.appendingPathComponent("controller-lease.db"))
         let coreJournal = state.appendingPathComponent("journal.json")
-        if fm.fileExists(atPath: coreJournal.path) {
-            let j = try JSONSerialization.jsonObject(with: Data(contentsOf: coreJournal)) as? [String: Any]
-            guard let phase = j?["phase"] as? String, ["succeeded", "rolled-back", "failed", "cancelled"].contains(phase) else { throw ManagerError.invalid("Resolve the existing updater recovery journal before selecting a runtime. The downloaded runtime is retained.") }
+        let coreRecord = try Self.read(CoreJob.self, at: coreJournal)
+        if let coreRecord, !Self.terminal.contains(coreRecord.phase) {
+            throw ManagerError.invalid("Resolve the existing updater recovery journal before selecting a runtime. The downloaded runtime is retained.")
         }
         // Reinstall can repair a broken pointer. Keep its artifacts if we cannot
         // identify the previous runtime with confidence.
-        let previous = Result { try Self.selectedRuntime(settings) }
-        var backupName: String?
+        let previous = try? Self.selectedRuntime(settings)
+        let earlier = try Self.read(Retention.self, at: Self.retentionFile(state))
+        var backupPath: String?
         if fm.fileExists(atPath: data.path) {
             try acquire(data.appendingPathComponent(".server-lease.db"))
             let lock = data.appendingPathComponent(".server-lock")
@@ -196,7 +307,8 @@ final class RuntimeSelection {
             let backup = state.appendingPathComponent("backups/native-" + UUID().uuidString)
             try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try DataSnapshot.copyVerified(from: data, to: backup)
-            backupName = backup.lastPathComponent
+            try Self.recordSnapshot(backup, in: state)
+            backupPath = backup.path
             let rehearsal = state.appendingPathComponent("rehearsal-" + UUID().uuidString)
             defer { try? fm.removeItem(at: rehearsal) }
             try fm.createDirectory(at: rehearsal, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -219,7 +331,12 @@ final class RuntimeSelection {
             guard process.terminationStatus == 0 else { throw ManagerError.invalid("This version cannot open a copy of your database. Choose a compatible newer release. Your data and backup are preserved.") }
         }
         var next = settings; next.runtimePath = runtime; next.configured = true
-        let retention = try? previous.map { Retention(previous: $0, backup: backupName) }.get()
+        // A selection that never started cannot become the next rollback runtime.
+        let unconfirmed = earlier?.release == previous && earlier?.started == false
+        let retention = Retention(release: runtime,
+            previous: unconfirmed ? earlier?.previous : previous,
+            backup: backupPath == nil ? nil : (unconfirmed ? earlier?.backup : backupPath),
+            coreJob: coreRecord?.job?.id)
         try Self.atomic(Pending(runtime: runtime, settings: next, retention: retention), to: state.appendingPathComponent("runtime-install.json"))
         var recovered = settings; try Self.recover(settingsURL: settingsURL, settings: &recovered, ownLease: false)
         return recovered
