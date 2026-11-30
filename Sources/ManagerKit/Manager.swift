@@ -489,7 +489,7 @@ import LocalAuthentication
     }
     public func log(_ event: String) {
         // Fixed operational labels only; never log pipe payloads or bootstrap links.
-        guard ["started", "stopped", "paired", "error", "server-failed", "finishing", "window-visible", "window-hidden"].contains(event) else { return }
+        guard ["started", "stopped", "paired", "error", "server-failed", "finishing", "retention-warning", "window-visible", "window-hidden"].contains(event) else { return }
         let directory = URL(fileURLWithPath: settings.statePath)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent("manager.log")

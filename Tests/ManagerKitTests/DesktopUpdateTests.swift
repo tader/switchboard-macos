@@ -42,6 +42,18 @@ final class DesktopUpdateTests: XCTestCase {
             statePath: state.path, fresh: true, stageOnly: true)
         defer { RuntimeInstaller.discardStaging(concurrentDownload, state: state.path) }
         XCTAssertTrue(concurrentDownload.contains("/.runtime-staging/"))
+        let transfer = URL(fileURLWithPath: concurrentDownload).deletingLastPathComponent()
+            .appendingPathComponent("transfer.partial")
+        try Data().write(to: transfer)
+        let writer = Task.detached {
+            let stream = try FileHandle(forWritingTo: transfer)
+            defer { try? stream.close() }
+            while !Task.isCancelled {
+                try stream.write(contentsOf: Data([42]))
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        defer { writer.cancel() }
         let obsolete = state.appendingPathComponent("backups/.fixture-obsolete")
         try fm.createDirectory(at: obsolete.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("obsolete".utf8).write(to: obsolete)
@@ -110,6 +122,7 @@ final class DesktopUpdateTests: XCTestCase {
 
         XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
         XCTAssertTrue(fm.isExecutableFile(atPath: concurrentDownload + "/bin/node"))
+        XCTAssertGreaterThan(try Data(contentsOf: transfer).count, 0)
         XCTAssertTrue(try XCTUnwrap(manager.settings.runtimePath).hasPrefix(state.appendingPathComponent("releases").path + "/"))
         let success = state.appendingPathComponent("last-success.json")
         let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))

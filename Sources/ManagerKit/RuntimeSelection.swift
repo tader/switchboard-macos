@@ -230,7 +230,8 @@ final class RuntimeSelection {
                   var retention = try read(Retention.self, at: file), retention.started,
                   retention.sweepVersion == nil || retention.sweepVersion == 2,
                   retention.conflicts?.isEmpty ?? true,
-                  try read(RollbackRecord.self, at: state.appendingPathComponent("current.json"))?.release == retention.release,
+                  let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")),
+                  current.release == retention.release,
                   let previous = retention.previous, let backup = retention.backup, let snapshot = retention.snapshot,
                   realDirectory(URL(fileURLWithPath: retention.release)),
                   realDirectory(URL(fileURLWithPath: previous)), realDirectory(URL(fileURLWithPath: backup)),
@@ -241,6 +242,8 @@ final class RuntimeSelection {
             guard record.map({ terminal.contains($0.phase) }) ?? true,
                   record?.phase != "succeeded" || record?.job?.id == retention.coreJob else { return }
 
+            guard try current.previous.map({ try Settings.canonical($0) == Settings.canonical(previous) }) ?? true,
+                  try current.backup.map({ try Settings.canonical($0) == Settings.canonical(backup) }) ?? true else { return }
             let backupURL = URL(fileURLWithPath: backup)
             let successFile = state.appendingPathComponent("last-success.json")
             let observed = try read(RollbackRecord.self, at: successFile)
