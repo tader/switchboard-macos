@@ -201,41 +201,50 @@ final class RuntimeSelection {
         return paths.flatMap(pathKeys)
     }
 
-    private static func sweepRoot(_ name: String, in state: RuntimeSweep) -> RuntimeSweep? {
+    private static func sweepRoot(_ name: String, in state: RuntimeSweep) throws -> RuntimeSweep? {
         do { return try RuntimeSweep(path: name, parent: state) }
         catch RuntimeSweep.Failure.system(ENOENT) { return nil }
-        catch {
+        catch RuntimeSweep.Failure.system(ENOTDIR), RuntimeSweep.Failure.system(ELOOP), RuntimeSweep.Failure.unsafe {
             log.error("Skipping an unsafe updater sweep root.")
             return nil
         }
     }
 
-    private static func captureRoots(_ state: RuntimeSweep) -> [String: String] {
+    private static func captureRoots(_ state: RuntimeSweep) throws -> [String: String] {
         var roots: [String: String] = [:]
         for name in ["backups", "releases"] {
-            if let root = sweepRoot(name, in: state) { roots[name] = RuntimeSweep.identity(root.info) }
+            if let info = try state.entry(name), info.st_mode & S_IFMT == S_IFDIR {
+                roots[name] = RuntimeSweep.identity(info)
+            }
         }
         return roots
     }
 
     private static func discover(_ state: URL, pinned: RuntimeSweep, roots: [String: String],
-                                 kept: [String]) throws -> [Artifact] {
+                                 kept: [String]) -> (plan: [Artifact], deferred: Set<String>) {
         var plan: [Artifact] = []
+        var deferred: Set<String> = []
         for name in ["backups", "releases"] {
-            guard let identity = roots[name], let root = sweepRoot(name, in: pinned) else { continue }
-            guard RuntimeSweep.identity(root.info) == identity else {
-                log.error("Skipping a substituted updater sweep root.")
-                continue
-            }
-            let caseSensitive = try root.caseSensitive()
-            for child in try root.names() {
-                let relative = name + "/" + child
-                guard !isKept(state.appendingPathComponent(relative), by: kept, caseSensitive: caseSensitive),
-                      let info = try root.entry(child) else { continue }
-                plan.append(Artifact(path: relative, identity: RuntimeSweep.identity(info), rootIdentity: identity))
+            do {
+                guard let identity = roots[name], let root = try sweepRoot(name, in: pinned) else { continue }
+                guard RuntimeSweep.identity(root.info) == identity else {
+                    log.error("Skipping a substituted updater sweep root.")
+                    continue
+                }
+                let caseSensitive = try root.caseSensitive()
+                let entries: [Artifact] = try root.names().compactMap { child in
+                    let relative = name + "/" + child
+                    guard !isKept(state.appendingPathComponent(relative), by: kept, caseSensitive: caseSensitive),
+                          let info = try root.entry(child) else { return nil }
+                    return Artifact(path: relative, identity: RuntimeSweep.identity(info), rootIdentity: identity)
+                }
+                plan.append(contentsOf: entries)
+            } catch {
+                deferred.insert(name)
+                log.error("Could not enumerate an updater sweep root. Cleanup will retry.")
             }
         }
-        return plan
+        return (plan, deferred)
     }
 
     static func confirmStartup(settings: Settings, runtime: String) {
@@ -311,21 +320,25 @@ final class RuntimeSelection {
             guard !roots.isEmpty else { return }
             retention.sweepVersion = 3
             retention.sweepRoots = roots
-            retention.sweep = try discover(state, pinned: pinned, roots: roots, kept: kept)
+            let inventory = discover(state, pinned: pinned, roots: roots, kept: kept)
+            let deferred = (retention.sweep ?? []).filter {
+                inventory.deferred.contains(String($0.path.prefix { $0 != "/" }))
+            }
+            retention.sweep = inventory.plan + deferred
             try atomic(retention, to: file)
             if observed != replacement { try atomic(replacement, to: successFile) }
-            var unfinished: [Artifact] = []
-            for artifact in retention.sweep ?? [] {
+            var unfinished = deferred
+            for artifact in inventory.plan {
                 let parts = artifact.path.split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 2, ["backups", "releases"].contains(parts[0]),
                       !parts[1].contains("\0"), !["", ".", ".."].contains(parts[1]) else { continue }
                 let target = state.appendingPathComponent(artifact.path)
-                guard let root = sweepRoot(String(parts[0]), in: pinned) else { continue }
-                guard RuntimeSweep.identity(root.info) == artifact.rootIdentity else {
-                    log.error("Skipping a substituted updater sweep root.")
-                    continue
-                }
                 do {
+                    guard let root = try sweepRoot(String(parts[0]), in: pinned) else { continue }
+                    guard RuntimeSweep.identity(root.info) == artifact.rootIdentity else {
+                        log.error("Skipping a substituted updater sweep root.")
+                        continue
+                    }
                     guard try !isKept(target, by: kept, caseSensitive: root.caseSensitive()),
                           let info = try root.entry(String(parts[1])) else { continue }
                     let identity = RuntimeSweep.identity(info)
@@ -342,7 +355,7 @@ final class RuntimeSelection {
                     log.error("An updater artifact could not be removed.")
                 }
             }
-            if !unfinished.isEmpty {
+            if !unfinished.isEmpty || !inventory.deferred.isEmpty {
                 retention.sweep = unfinished
                 try atomic(retention, to: file)
                 return
@@ -528,7 +541,7 @@ final class RuntimeSelection {
             conflicts: conflicts.isEmpty ? nil : conflicts)
         if conflicts.isEmpty, retention.previous != nil, retention.backup != nil {
             retention.sweepVersion = 3
-            retention.sweepRoots = Self.captureRoots(pinned)
+            retention.sweepRoots = try Self.captureRoots(pinned)
         }
         try Self.atomic(Pending(runtime: runtime, settings: next, retention: retention), to: state.appendingPathComponent("runtime-install.json"))
         var recovered = settings; try Self.recover(settingsURL: settingsURL, settings: &recovered, ownLease: false)

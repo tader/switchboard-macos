@@ -122,11 +122,64 @@ final class DesktopUpdateTests: XCTestCase {
             while manager.isRunning || manager.working { try await Task.sleep(for: .milliseconds(100)) }
             throw error
         }
-        manager.stop()
-        let stopDeadline = Date().addingTimeInterval(15)
-        while manager.isRunning || manager.working {
-            if Date() > stopDeadline { return XCTFail("Owned server did not stop") }
-            try await Task.sleep(for: .milliseconds(100))
+        func stopManager() async throws {
+            manager.stop()
+            let deadline = Date().addingTimeInterval(15)
+            while manager.isRunning || manager.working {
+                if Date() > deadline { throw ManagerError.invalid("Owned server did not stop.") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        let runtime = try XCTUnwrap(manager.settings.runtimePath)
+        if fm.fileExists(atPath: runtime + "/updater/native-sweep.node") {
+            try await stopManager()
+        } else {
+            // The old supervisor leaves finalization to Swift. Deny directory
+            // reads after selection pins the root, while allowing traversal.
+            let releases = state.appendingPathComponent("releases")
+            let intent = state.appendingPathComponent("runtime-retention.json")
+            func pending() throws -> RuntimeSelection.Retention {
+                try JSONDecoder().decode(RuntimeSelection.Retention.self, from: Data(contentsOf: intent))
+            }
+            let rootIdentity = try XCTUnwrap(pending().sweepRoots?["releases"])
+            // The existing fixture's obsolete file lives in backups. Put an
+            // additional obsolete entry in the temporarily unreadable root.
+            let blocked = releases.appendingPathComponent("blocked-obsolete")
+            try Data("obsolete".utf8).write(to: blocked)
+            try fm.setAttributes([.posixPermissions: 0o100], ofItemAtPath: releases.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: releases.path) }
+            XCTAssertThrowsError(try fm.contentsOfDirectory(atPath: releases.path))
+            try await stopManager()
+            let confirmed = state.appendingPathComponent("last-success.json")
+            let published = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: confirmed))
+            XCTAssertEqual(published["previous"], previousRuntime)
+            XCTAssertEqual(published["release"], runtime)
+            XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(published["backup"])))
+            XCTAssertTrue(fm.fileExists(atPath: blocked.path))
+            XCTAssertEqual(try pending().sweepRoots?["releases"], rootIdentity)
+            manager.start()
+            do {
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                XCTAssertEqual(try pending().sweepRoots?["releases"], rootIdentity)
+            } catch {
+                try await stopManager()
+                throw error
+            }
+            try await stopManager()
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: releases.path)
+            manager.start()
+            do {
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                XCTAssertFalse(fm.fileExists(atPath: blocked.path))
+                XCTAssertFalse(fm.fileExists(atPath: intent.path))
+            } catch {
+                try await stopManager()
+                throw error
+            }
+            try await stopManager()
         }
 
         XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
