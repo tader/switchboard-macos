@@ -2,6 +2,92 @@ import XCTest
 @testable import ManagerKit
 
 final class RuntimeSelectionTests: XCTestCase {
+    func testRetentionRunsOnlyAfterSuccessfulSelectionAndPreservesRollback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let state = root.appendingPathComponent("state")
+        let data = root.appendingPathComponent("data")
+        let file = root.appendingPathComponent("settings.json")
+        let backups = state.appendingPathComponent("backups")
+        let releases = state.appendingPathComponent("releases")
+        try fm.createDirectory(at: data, withIntermediateDirectories: true)
+        let original = Data("original data".utf8)
+        try original.write(to: data.appendingPathComponent("switchboard.db"))
+        func directory(_ parent: URL, _ name: String) throws -> URL {
+            let url = parent.appendingPathComponent(name)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        func release(_ digit: Character, fresh: Bool = false, result: Int = 0) throws -> URL {
+            let revision = String(repeating: digit, count: 40)
+            let arch = RuntimeInstaller.arch
+            let runtime = try directory(releases, fresh ? "\(revision)-\(arch)-\(UUID())" : revision)
+            let node = try directory(runtime, "bin").appendingPathComponent("node")
+            try Data("#!/bin/sh\nexit \(result)\n".utf8).write(to: node)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: node.path)
+            let manifest = RuntimeManifest(origin: "tader/switchboard", version: "1.0.0",
+                revision: revision, protocol: 1, platform: "darwin", arch: arch,
+                archive: "switchboard-runtime-darwin-\(arch).tar.gz", sha256: String(repeating: "b", count: 64))
+            try JSONEncoder().encode(manifest).write(to: runtime.appendingPathComponent("runtime.json"))
+            try Data().write(to: runtime.appendingPathComponent(".prepared"))
+            return runtime
+        }
+        let oldRelease = try release("a")
+        let oldReinstall = try release("b", fresh: true)
+        let previous = try release("c", fresh: true)
+        let failed = try release("d", fresh: true, result: 1)
+        let active = try release("e", fresh: true)
+        let oldNative = try directory(backups, "native-\(UUID())")
+        let oldCore = try directory(backups, String(repeating: "0", count: 32))
+        try original.write(to: oldCore.appendingPathComponent("hub.db"))
+        let unrelatedBackup = try directory(backups, "manual-export")
+        let unrelatedID = try directory(backups, String(repeating: "1", count: 32))
+        let unrelatedRelease = try directory(releases, String(repeating: "f", count: 40))
+        let symlink = backups.appendingPathComponent("native-\(UUID())")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: unrelatedBackup)
+        var settings = Settings()
+        settings.statePath = state.path
+        settings.dataPath = data.path
+        settings.runtimePath = previous.path
+        try RuntimeSelection.atomic(["release": previous.path], to: state.appendingPathComponent("current.json"))
+
+        XCTAssertThrowsError(try RuntimeSelection().select(runtime: failed.path, settings: settings, settingsURL: file))
+        XCTAssertEqual(try RuntimeSelection.selectedRuntime(settings), previous.path)
+        for artifact in [oldRelease, oldReinstall, oldNative, oldCore, failed, previous] {
+            XCTAssertTrue(fm.fileExists(atPath: artifact.path), artifact.lastPathComponent)
+        }
+        let failedSnapshots = try fm.contentsOfDirectory(atPath: backups.path).filter {
+            $0.hasPrefix("native-") && $0 != oldNative.lastPathComponent && $0 != symlink.lastPathComponent
+        }
+        XCTAssertEqual(failedSnapshots.count, 1)
+
+        settings = try RuntimeSelection().select(runtime: active.path, settings: settings, settingsURL: file)
+        XCTAssertEqual(try RuntimeSelection.selectedRuntime(settings), active.path)
+        for artifact in [oldRelease, oldReinstall, oldNative, oldCore, failed] {
+            XCTAssertFalse(fm.fileExists(atPath: artifact.path), artifact.lastPathComponent)
+        }
+        for artifact in [previous, active, unrelatedBackup, unrelatedID, unrelatedRelease, symlink] {
+            XCTAssertTrue(fm.fileExists(atPath: artifact.path), artifact.lastPathComponent)
+        }
+        let retained = try fm.contentsOfDirectory(atPath: backups.path).filter {
+            $0.hasPrefix("native-") && $0 != symlink.lastPathComponent
+        }
+        let snapshot = try XCTUnwrap(retained.first)
+        XCTAssertEqual(retained.count, 1)
+        XCTAssertFalse(failedSnapshots.contains(snapshot))
+        XCTAssertEqual(try Data(contentsOf: backups.appendingPathComponent(snapshot + "/switchboard.db")), original)
+        XCTAssertEqual(try Data(contentsOf: data.appendingPathComponent("switchboard.db")), original)
+
+        // Replay the final recovery step with the same committed retention pair.
+        let pending = RuntimeSelection.Pending(runtime: active.path, settings: settings,
+            retention: .init(previous: previous.path, backup: snapshot))
+        try RuntimeSelection.atomic(pending, to: state.appendingPathComponent("runtime-install.json"))
+        let beforeReplay = try fm.contentsOfDirectory(atPath: backups.path).sorted()
+        try RuntimeSelection.recover(settingsURL: file, settings: &settings)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backups.path).sorted(), beforeReplay)
+        XCTAssertTrue(fm.fileExists(atPath: previous.path))
+    }
     func testReleaseCatalogueFiltersDraftsAndMarksMissingAssets() throws {
         let bytes = Data("""
         [{"draft":false,"tag_name":"v1.0.0-beta.1","prerelease":true,"assets":[]},
