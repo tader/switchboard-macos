@@ -65,6 +65,42 @@ enum DataSnapshot {
         let parts = Array(repeating: "..", count: a.count - common) + b.dropFirst(common)
         return parts.isEmpty ? "." : parts.joined(separator: "/")
     }
+    /// Matches the core updater's snapshotDigest format on macOS.
+    static func retentionDigest(_ root: URL) throws -> String {
+        let fm = FileManager.default
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        var digest = SHA256()
+        func add(_ fields: [String]) throws { digest.update(data: try encoder.encode(fields)) }
+        func visit(_ relative: String) throws {
+            let item = relative.isEmpty ? root : root.appendingPathComponent(relative)
+            if let link = try? fm.destinationOfSymbolicLink(atPath: item.path) {
+                try add([relative, "link", link])
+                return
+            }
+            switch try fm.attributesOfItem(atPath: item.path)[.type] as? FileAttributeType {
+            case .typeDirectory:
+                try add([relative, "directory"])
+                let names = try fm.contentsOfDirectory(atPath: item.path).sorted {
+                    $0.utf16.lexicographicallyPrecedes($1.utf16)
+                }
+                for name in names { try visit(relative.isEmpty ? name : relative + "/" + name) }
+            case .typeRegular:
+                let handle = try FileHandle(forReadingFrom: item)
+                defer { try? handle.close() }
+                var contents = SHA256()
+                while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty {
+                    contents.update(data: bytes)
+                }
+                try add([relative, "file", contents.finalize().map { String(format: "%02x", $0) }.joined()])
+            default:
+                throw ManagerError.invalid("Unsupported snapshot entry.")
+            }
+        }
+        try visit("")
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func copyVerified(from original: URL, to destination: URL) throws {
         let fm = FileManager.default
         let root = original.resolvingSymlinksInPath().standardizedFileURL

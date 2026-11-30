@@ -44,11 +44,18 @@ final class RuntimeSelectionTests: XCTestCase {
         let job = String(repeating: "0", count: 32)
         let oldBackup = try directory("state/backups/\(job)")
         let lookalike = try directory("state/backups/" + String(repeating: "1", count: 32))
-        let nativeLookalike = try directory("state/backups/native-\(UUID())")
+        let nativeLookalike = root.appendingPathComponent("state/backups/native-" + UUID().uuidString)
         let unrelated = try directory("state/releases/unrelated")
         let history = try directory("state/history")
         let original = Data("pre-update database".utf8)
-        for folder in [try directory("data"), oldBackup, lookalike, nativeLookalike] {
+        try fm.createDirectory(at: data, withIntermediateDirectories: true)
+        let secret = Data("fixture secret key".utf8)
+        try secret.write(to: data.appendingPathComponent("secret.key"))
+        let plugin = try directory("data/extensions/fixture")
+        try Data("plugin state".utf8).write(to: plugin.appendingPathComponent("state.json"))
+        try fm.createSymbolicLink(atPath: data.appendingPathComponent("plugin-state").path,
+                                  withDestinationPath: "extensions/fixture/state.json")
+        for folder in [data, oldBackup, lookalike] {
             try original.write(to: folder.appendingPathComponent("switchboard.db"))
         }
         struct JobRecord: Encodable {
@@ -56,6 +63,10 @@ final class RuntimeSelectionTests: XCTestCase {
             let phase = "succeeded"
             let backup: String
         }
+        // The previous writer made a verified copy, with no sidecar ownership record.
+        let legacySnapshot = root.appendingPathComponent("state/backups/native-" + UUID().uuidString)
+        try DataSnapshot.copyVerified(from: data, to: legacySnapshot)
+        try fm.copyItem(at: legacySnapshot, to: nativeLookalike)
         let coreJob = JobRecord(job: ["id": job], backup: oldBackup.path)
         try RuntimeSelection.atomic(coreJob, to: history.appendingPathComponent(job + ".json"))
         try RuntimeSelection.atomic(coreJob, to: state.appendingPathComponent("journal.json"))
@@ -95,6 +106,8 @@ final class RuntimeSelectionTests: XCTestCase {
         manager.stop()
         try await waitUntil { !manager.isRunning && !manager.working }
         lease = nil
+        struct CancelledJob: Encodable { let job = ["id": "another-job"]; let phase = "cancelled" }
+        try RuntimeSelection.atomic(CancelledJob(), to: state.appendingPathComponent("journal.json"))
         let retention = state.appendingPathComponent("runtime-retention.json")
         RuntimeSelection.finishRetention(settings: manager.settings) { target in
             // Leave a partially removed release that no longer has its marker.
@@ -113,16 +126,32 @@ final class RuntimeSelectionTests: XCTestCase {
         try await waitUntil { !restarted.isRunning && !restarted.working }
         XCTAssertFalse(fm.fileExists(atPath: retention.path))
         for item in [old, failed, cancelled, oldBackup] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
-        for item in [active, previous, lookalike, nativeLookalike, unrelated] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
+        for item in [active, previous, lookalike, nativeLookalike, legacySnapshot, unrelated] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
         let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(pair["release"], active.path)
         XCTAssertEqual(pair["previous"], previous.path)
         let remaining = try fm.contentsOfDirectory(atPath: state.appendingPathComponent("backups").path)
-        XCTAssertEqual(Set(remaining), Set([lookalike.lastPathComponent, nativeLookalike.lastPathComponent,
+        XCTAssertEqual(Set(remaining), Set([lookalike.lastPathComponent, nativeLookalike.lastPathComponent, legacySnapshot.lastPathComponent,
             URL(fileURLWithPath: try XCTUnwrap(pair["backup"])).lastPathComponent]))
         let restored = root.appendingPathComponent("restored")
         try DataSnapshot.copyVerified(from: URL(fileURLWithPath: XCTUnwrap(pair["backup"])), to: restored)
         XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("switchboard.db")), original)
+        XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("secret.key")), secret)
+        XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("plugin-state")), Data("plugin state".utf8))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: restored.appendingPathComponent("plugin-state").path),
+                       "extensions/fixture/state.json")
+        var restoreSettings = settings
+        restoreSettings.dataPath = restored.path
+        restoreSettings.statePath = try directory("restore-state").path
+        restoreSettings.runtimePath = try XCTUnwrap(pair["previous"])
+        let restoreFile = root.appendingPathComponent("restore-settings.json")
+        try restoreSettings.save(restoreFile)
+        let restoredManager = Manager(settingsURL: restoreFile)
+        restoredManager.runtimeTokenReader = { nil }
+        restoredManager.start()
+        try await waitUntil { restoredManager.phase == "Running" }
+        restoredManager.stop()
+        try await waitUntil { !restoredManager.isRunning && !restoredManager.working }
 
         // A missing source data folder cannot replace the discoverable pair.
         try fm.moveItem(at: data, to: root.appendingPathComponent("saved-data"))
@@ -135,6 +164,48 @@ final class RuntimeSelectionTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success)), pair)
         XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(pair["backup"])))
         XCTAssertTrue(fm.fileExists(atPath: previous.path))
+
+        // Re-select from the known baseline, then replace the new snapshot before
+        // the older supervisor releases its lease.
+        try fm.moveItem(at: root.appendingPathComponent("saved-data"), to: data.appendingPathComponent("recovered-data"))
+        let recoveredData = data.appendingPathComponent("recovered-data")
+        try fm.removeItem(at: retention)
+        let candidate = try release("c")
+        var replacementSettings = restarted.settings
+        replacementSettings.dataPath = recoveredData.path
+        try replacementSettings.save(file)
+        try RuntimeSelection.atomic(["release": active.path], to: state.appendingPathComponent("current.json"))
+        let replacementManager = Manager(settingsURL: file)
+        replacementManager.runtimeTokenReader = { nil }
+        replacementManager.runtimeInstaller = { _ in candidate.path }
+        replacementManager.installRuntime(selection)
+        try await waitUntil { replacementManager.phase == "Running" }
+        let receipt = try JSONDecoder().decode(RuntimeSelection.Retention.self, from: Data(contentsOf: retention))
+        let candidateBackup = URL(fileURLWithPath: try XCTUnwrap(receipt.backup))
+        try fm.moveItem(at: candidateBackup, to: root.appendingPathComponent("saved-candidate-backup"))
+        try fm.createDirectory(at: candidateBackup, withIntermediateDirectories: false)
+        replacementManager.stop()
+        try await waitUntil { !replacementManager.isRunning && !replacementManager.working }
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success)), pair)
+        XCTAssertTrue(fm.fileExists(atPath: previous.path))
+
+        // An older installer had no pending retention record to explain why the
+        // selected release differs from the last confirmed release.
+        try fm.removeItem(at: retention)
+        let legacyPair = ["release": candidate.path, "previous": noData.path, "backup": legacySnapshot.path]
+        try RuntimeSelection.atomic(legacyPair, to: state.appendingPathComponent("current.json"))
+        let successor = try release("d")
+        replacementManager.runtimeInstaller = { _ in successor.path }
+        replacementManager.installRuntime(selection)
+        try await waitUntil { replacementManager.phase == "Running" }
+        replacementManager.stop()
+        try await waitUntil { !replacementManager.isRunning && !replacementManager.working }
+        let unresolved = try JSONDecoder().decode(RuntimeSelection.Retention.self, from: Data(contentsOf: retention))
+        XCTAssertEqual(unresolved.conflicts?.map(\.release), [candidate.path, active.path])
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success)), pair)
+        for artifact in [noData, candidate, previous, legacySnapshot] {
+            XCTAssertTrue(fm.fileExists(atPath: artifact.path), artifact.path)
+        }
     }
     func testReleaseCatalogueFiltersDraftsAndMarksMissingAssets() throws {
         let bytes = Data("""

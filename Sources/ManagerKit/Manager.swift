@@ -503,7 +503,9 @@ import LocalAuthentication
                 if let runtime = startupRuntime {
                     startupRuntime = nil
                     guard phase == "Starting…" else { continue }
-                    RuntimeSelection.confirmStartup(settings: settings, runtime: runtime)
+                    if m["nativeRetention"] as? Bool != true {
+                        RuntimeSelection.confirmStartup(settings: settings, runtime: runtime)
+                    }
                 }
                 invalidateStatus(); phase = "Running"; working = false
                 accountCapabilities = m["accountCapabilities"] as? [String] ?? []

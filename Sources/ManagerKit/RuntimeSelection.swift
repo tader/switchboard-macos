@@ -23,12 +23,25 @@ final class RuntimeSelection {
         let previous: String?
         let backup: String?
         var coreJob: String?
+        var snapshot: SnapshotReceipt?
+        var baseline: RollbackRecord?
+        var conflicts: [RollbackRecord]?
         var started = false
         var plan: [Artifact]?
     }
+    struct RollbackRecord: Codable, Equatable {
+        let release: String
+        let previous: String?
+        let backup: String?
+        let jobId: String?
+    }
+    struct SnapshotReceipt: Codable, Equatable {
+        let inode: String
+        let digest: String
+    }
     struct Artifact: Codable {
         let path: String
-        let inode: UInt64
+        let inode: String
     }
     struct Pending: Codable {
         let runtime: String
@@ -59,24 +72,36 @@ final class RuntimeSelection {
         return values.isRegularFile == true && values.isSymbolicLink != true
     }
 
-    private static func inode(_ url: URL) throws -> UInt64 {
+    private static func inode(_ url: URL) throws -> String {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         guard let number = attributes[.systemFileNumber] as? NSNumber else {
             throw ManagerError.invalid("Could not identify updater artifact.")
         }
-        return number.uint64Value
+        return String(number.uint64Value)
     }
 
     private static func ownershipFile(_ state: URL, _ backup: URL) -> URL {
         state.appendingPathComponent("snapshot-ownership").appendingPathComponent(backup.lastPathComponent + ".json")
     }
 
-    private static func recordSnapshot(_ backup: URL, in state: URL) throws {
+    private static func recordSnapshot(_ backup: URL, in state: URL) throws -> SnapshotReceipt {
         let marker = ownershipFile(state, backup)
         let folder = marker.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard realDirectory(folder) else { throw ManagerError.invalid("Invalid snapshot ownership folder.") }
-        try atomic(["inode": inode(backup)], to: marker)
+        let receipt = try SnapshotReceipt(inode: inode(backup), digest: DataSnapshot.retentionDigest(backup))
+        try atomic(receipt, to: marker)
+        return receipt
+    }
+
+    private struct ArtifactIdentity: Decodable {
+        let inode: String
+        init(from decoder: Decoder) throws {
+            enum Key: CodingKey { case inode }
+            let values = try decoder.container(keyedBy: Key.self)
+            if let text = try? values.decode(String.self, forKey: .inode) { inode = text }
+            else { inode = String(try values.decode(UInt64.self, forKey: .inode)) }
+        }
     }
 
     private struct CoreJob: Decodable {
@@ -91,9 +116,9 @@ final class RuntimeSelection {
         if name.hasPrefix("native-"), UUID(uuidString: String(name.dropFirst(7))) != nil {
             let marker = ownershipFile(state, child)
             guard realDirectory(marker.deletingLastPathComponent()),
-                  regularFile(marker), let record = try? read([String: UInt64].self, at: marker),
+                  regularFile(marker), let record = try? read(ArtifactIdentity.self, at: marker),
                   let identity = try? inode(child) else { return false }
-            return record["inode"] == identity
+            return record.inode == identity
         }
         let historyFile = state.appendingPathComponent("history/\(name).json")
         guard name.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
@@ -114,6 +139,32 @@ final class RuntimeSelection {
         let prefix = "\(manifest.revision)-\(manifest.arch)-"
         return name == manifest.revision
             || (name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil)
+    }
+
+    private static func isKept(_ url: URL, by paths: [String]) -> Bool {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return paths.contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
+
+    private static func keptPaths(_ retention: Retention) -> [String] {
+        [retention.release, retention.previous, retention.backup].compactMap { $0 }.map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+    }
+
+    private static func discover(_ state: URL, retention: Retention) throws -> [Artifact] {
+        let kept = keptPaths(retention)
+        var plan: [Artifact] = []
+        for name in ["backups", "releases"] {
+            let root = state.appendingPathComponent(name)
+            guard realDirectory(root) else { continue }
+            for child in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) {
+                guard realDirectory(child), !isKept(child, by: kept),
+                      name == "backups" ? ownedBackup(child, state: state) : ownedRelease(child) else { continue }
+                plan.append(Artifact(path: name + "/" + child.lastPathComponent, inode: try inode(child)))
+            }
+        }
+        return plan
     }
 
     static func confirmStartup(settings: Settings, runtime: String) {
@@ -141,41 +192,35 @@ final class RuntimeSelection {
             try ownership.acquire(state.appendingPathComponent("controller-lease.db"))
             defer { withExtendedLifetime(ownership) {} }
             guard var retention = try read(Retention.self, at: file), retention.started,
+                  retention.conflicts?.isEmpty ?? true,
                   try selectedRuntime(settings) == retention.release,
-                  let previous = retention.previous, let backup = retention.backup,
+                  let previous = retention.previous, let backup = retention.backup, let snapshot = retention.snapshot,
                   realDirectory(URL(fileURLWithPath: retention.release)),
                   realDirectory(URL(fileURLWithPath: previous)), realDirectory(URL(fileURLWithPath: backup)),
                   realDirectory(URL(fileURLWithPath: settings.dataPath)) else { return }
             try ownership.acquire(URL(fileURLWithPath: settings.dataPath).appendingPathComponent(".server-lease.db"))
             let journal = state.appendingPathComponent("journal.json")
             let record = try read(CoreJob.self, at: journal)
-            guard record?.job?.id == retention.coreJob,
-                  record.map({ terminal.contains($0.phase) }) ?? true else { return }
+            guard record.map({ terminal.contains($0.phase) }) ?? true,
+                  record?.phase != "succeeded" || record?.job?.id == retention.coreJob else { return }
 
-            // Both controllers document this file as the current rollback pair.
-            try atomic(["jobId": URL(fileURLWithPath: backup).lastPathComponent,
-                        "release": retention.release, "previous": previous, "backup": backup],
-                       to: state.appendingPathComponent("last-success.json"))
-            let kept = [retention.release, previous, backup].map {
-                URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
-            }
-            func isKept(_ url: URL) -> Bool {
-                let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-                return kept.contains { $0 == path || $0.hasPrefix(path + "/") }
-            }
+            let backupURL = URL(fileURLWithPath: backup)
+            let successFile = state.appendingPathComponent("last-success.json")
+            let observed = try read(RollbackRecord.self, at: successFile)
+            let replacement = RollbackRecord(release: retention.release, previous: previous, backup: backup,
+                                             jobId: backupURL.lastPathComponent)
+            guard observed == retention.baseline || observed == replacement,
+                  realDirectory(state.appendingPathComponent("backups")),
+                  backupURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+                    == state.appendingPathComponent("backups").resolvingSymlinksInPath().path,
+                  ownedBackup(backupURL, state: state),
+                  try read(SnapshotReceipt.self, at: ownershipFile(state, backupURL)) == snapshot,
+                  try inode(backupURL) == snapshot.inode,
+                  try DataSnapshot.retentionDigest(backupURL) == snapshot.digest else { return }
+            if observed != replacement { try atomic(replacement, to: successFile) }
+            let kept = keptPaths(retention)
             if retention.plan == nil {
-                var plan: [Artifact] = []
-                for name in ["backups", "releases"] {
-                    let root = state.appendingPathComponent(name)
-                    guard realDirectory(root) else { continue }
-                    for child in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys)) {
-                        guard realDirectory(child) else { continue }
-                        guard !isKept(child),
-                              name == "backups" ? ownedBackup(child, state: state) : ownedRelease(child) else { continue }
-                        plan.append(Artifact(path: name + "/" + child.lastPathComponent, inode: try inode(child)))
-                    }
-                }
-                retention.plan = plan
+                retention.plan = try discover(state, retention: retention)
                 try atomic(retention, to: file)
             }
             for artifact in retention.plan ?? [] {
@@ -184,7 +229,7 @@ final class RuntimeSelection {
                       !["", ".", ".."].contains(parts[1]) else { continue }
                 let target = state.appendingPathComponent(artifact.path)
                 guard realDirectory(target.deletingLastPathComponent()), realDirectory(target),
-                      !isKept(target), try inode(target) == artifact.inode else { continue }
+                      !isKept(target, by: kept), try inode(target) == artifact.inode else { continue }
                 try remove(target)
                 let marker = ownershipFile(state, target)
                 if parts[0] == "backups", realDirectory(marker.deletingLastPathComponent()) {
@@ -199,7 +244,7 @@ final class RuntimeSelection {
     static func selectedRuntime(_ settings: Settings) throws -> String? {
         let current = URL(fileURLWithPath: settings.statePath).appendingPathComponent("current.json")
         guard FileManager.default.fileExists(atPath: current.path) else { return settings.runtimePath }
-        guard let selected = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: current))["release"] else {
+        guard let selected = try read(RollbackRecord.self, at: current)?.release else {
             throw ManagerError.invalid("The selected runtime metadata needs repair.")
         }
         return selected
@@ -288,7 +333,10 @@ final class RuntimeSelection {
         // identify the previous runtime with confidence.
         let previous = try? Self.selectedRuntime(settings)
         let earlier = try Self.read(Retention.self, at: Self.retentionFile(state))
+        let confirmed = try Self.read(RollbackRecord.self, at: state.appendingPathComponent("last-success.json"))
+        let selection = try? Self.read(RollbackRecord.self, at: state.appendingPathComponent("current.json"))
         var backupPath: String?
+        var snapshot: SnapshotReceipt?
         if fm.fileExists(atPath: data.path) {
             try acquire(data.appendingPathComponent(".server-lease.db"))
             let lock = data.appendingPathComponent(".server-lock")
@@ -307,7 +355,7 @@ final class RuntimeSelection {
             let backup = state.appendingPathComponent("backups/native-" + UUID().uuidString)
             try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try DataSnapshot.copyVerified(from: data, to: backup)
-            try Self.recordSnapshot(backup, in: state)
+            snapshot = try Self.recordSnapshot(backup, in: state)
             backupPath = backup.path
             let rehearsal = state.appendingPathComponent("rehearsal-" + UUID().uuidString)
             defer { try? fm.removeItem(at: rehearsal) }
@@ -333,10 +381,24 @@ final class RuntimeSelection {
         var next = settings; next.runtimePath = runtime; next.configured = true
         // A selection that never started cannot become the next rollback runtime.
         let unconfirmed = earlier?.release == previous && earlier?.started == false
-        let retention = Retention(release: runtime,
+        var conflicts = earlier?.conflicts ?? []
+        if !unconfirmed, let confirmed, let selection, selection.release != confirmed.release {
+            conflicts.append(contentsOf: [selection, confirmed])
+        } else if let confirmed, let selection,
+                  (selection.previous != nil && selection.previous != confirmed.previous)
+                    || (selection.backup != nil && selection.backup != confirmed.backup) {
+            conflicts.append(contentsOf: [selection, confirmed])
+        }
+        var retention = Retention(release: runtime,
             previous: unconfirmed ? earlier?.previous : previous,
             backup: backupPath == nil ? nil : (unconfirmed ? earlier?.backup : backupPath),
-            coreJob: coreRecord?.job?.id)
+            coreJob: coreRecord?.job?.id,
+            snapshot: snapshot == nil ? nil : (unconfirmed ? earlier?.snapshot : snapshot),
+            baseline: confirmed,
+            conflicts: conflicts.isEmpty ? nil : conflicts)
+        if conflicts.isEmpty, retention.previous != nil, retention.backup != nil {
+            retention.plan = try? Self.discover(state, retention: retention)
+        }
         try Self.atomic(Pending(runtime: runtime, settings: next, retention: retention), to: state.appendingPathComponent("runtime-install.json"))
         var recovered = settings; try Self.recover(settingsURL: settingsURL, settings: &recovered, ownLease: false)
         return recovered

@@ -37,9 +37,10 @@ final class DesktopUpdateTests: XCTestCase {
         settings.runtimePath = affectedRuntime ?? fixedRuntime; settings.configured = true; settings.port = Int.random(in: 20000...50000)
         settings.browserURL = "http://127.0.0.1:\(settings.port)"
         let file = root.appendingPathComponent("settings.json"); try settings.save(file)
+        let previousRuntime = try XCTUnwrap(settings.runtimePath)
         let manager = Manager(settingsURL: file)
-        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state) }
-        func waitForReady() async throws {
+        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state, fresh: true) }
+        func waitForReady(_ manager: Manager) async throws {
             let deadline = Date().addingTimeInterval(60)
             while !manager.canOpenBrowser {
                 if let error = manager.error { throw ManagerError.invalid(error) }
@@ -64,18 +65,18 @@ final class DesktopUpdateTests: XCTestCase {
         do {
             if affectedRuntime != nil {
                 manager.start()
-                try await waitForReady()
+                try await waitForReady(manager)
                 try await checkPolicy(reason: "restore-unsupported")
             }
             manager.installRuntime(RuntimeRelease(tag: "v" + manifest.version, prerelease: false, available: true))
             // The old runtime may still be ready while the manager stops it for installation.
             let deadline = Date().addingTimeInterval(60)
-            while !manager.canOpenBrowser || manager.settings.runtimePath == affectedRuntime {
+            while !manager.canOpenBrowser || manager.settings.runtimePath == previousRuntime {
                 if let error = manager.error { throw ManagerError.invalid(error) }
                 if Date() > deadline { throw ManagerError.invalid("Repair did not start the selected runtime automatically.") }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            try await waitForReady()
+            try await waitForReady(manager)
             try await checkPolicy(reason: "ready")
         } catch {
             manager.stop()
@@ -86,6 +87,39 @@ final class DesktopUpdateTests: XCTestCase {
         let stopDeadline = Date().addingTimeInterval(15)
         while manager.isRunning || manager.working {
             if Date() > stopDeadline { return XCTFail("Owned server did not stop") }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        let success = state.appendingPathComponent("last-success.json")
+        let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+        XCTAssertEqual(pair["previous"], previousRuntime)
+        XCTAssertEqual(pair["release"], manager.settings.runtimePath)
+        let snapshot = URL(fileURLWithPath: try XCTUnwrap(pair["backup"]))
+        let restored = root.appendingPathComponent("restored-data")
+        try DataSnapshot.copyVerified(from: snapshot, to: restored)
+        XCTAssertEqual(try DataSnapshot.retentionDigest(restored), try DataSnapshot.retentionDigest(snapshot))
+        var rollback = settings
+        rollback.runtimePath = try XCTUnwrap(pair["previous"])
+        rollback.dataPath = restored.path
+        rollback.statePath = root.appendingPathComponent("restored-state").path
+        let rollbackFile = root.appendingPathComponent("restored-settings.json")
+        try rollback.save(rollbackFile)
+        let rollbackManager = Manager(settingsURL: rollbackFile)
+        rollbackManager.start()
+        do {
+            try await waitForReady(rollbackManager)
+            // The original session and saved policy prove the restored server can
+            // open the database and use the complete snapshot.
+            try await checkPolicy(reason: affectedRuntime == nil ? "ready" : "restore-unsupported")
+        } catch {
+            rollbackManager.stop()
+            while rollbackManager.isRunning || rollbackManager.working { try await Task.sleep(for: .milliseconds(100)) }
+            throw error
+        }
+        rollbackManager.stop()
+        let rollbackStopDeadline = Date().addingTimeInterval(15)
+        while rollbackManager.isRunning || rollbackManager.working {
+            if Date() > rollbackStopDeadline { return XCTFail("Restored server did not stop") }
             try await Task.sleep(for: .milliseconds(100))
         }
     }

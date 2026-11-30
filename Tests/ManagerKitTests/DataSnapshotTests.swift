@@ -2,6 +2,15 @@ import XCTest
 @testable import ManagerKit
 
 final class DataSnapshotTests: XCTestCase {
+    func testRetentionDigestMatchesCoreSnapshotFormat() throws {
+        let fm = FileManager.default, root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root.appendingPathComponent("dir"), withIntermediateDirectories: true)
+        try Data("test content".utf8).write(to: root.appendingPathComponent("dir/x.txt"))
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("link").path, withDestinationPath: "dir/x.txt")
+        XCTAssertEqual(try DataSnapshot.retentionDigest(root), "34810845a9bc0701f7fab4820bf6c31ba2e90535d311746b8ec52a9fd5eb898b")
+    }
+
     func testInternalLinksRemainInsideSnapshotAfterOriginalIsRemoved() throws {
         let fm = FileManager.default, base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: base) }
