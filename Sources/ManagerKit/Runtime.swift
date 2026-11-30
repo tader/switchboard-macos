@@ -76,7 +76,7 @@ public enum RuntimeInstaller {
         try manifest.validate(version: release.version, revision: revision, arch: arch)
         let archive = try await download(URL(string: base + manifest.archive)!, progress: progress)
         progress?(TransferProgress(received: 0, total: nil, stage: "Verifying and unpacking…"))
-        return try extract(archive: archive, manifest: manifest, statePath: statePath, fresh: true)
+        return try extract(archive: archive, manifest: manifest, statePath: statePath, fresh: true, stageOnly: true)
     }
     public static func inspectTar(_ bytes: Data) throws {
         func string(_ offset: Int, _ count: Int) -> String { String(decoding: bytes[offset..<offset+count].prefix { $0 != 0 }, as: UTF8.self) }
@@ -92,39 +92,85 @@ public enum RuntimeInstaller {
         }
         throw ManagerError.invalid("Truncated runtime archive.")
     }
-    public static func extract(archive: Data, manifest: RuntimeManifest, statePath: String, fresh: Bool = false) throws -> String {
+    public static func extract(archive: Data, manifest: RuntimeManifest, statePath: String, fresh: Bool = false, stageOnly: Bool = false) throws -> String {
         try Task.checkCancellation()
         try manifest.validate(version: manifest.version, revision: manifest.revision, arch: arch)
         let digest = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
         guard digest == manifest.sha256 else { throw ManagerError.invalid("Runtime checksum mismatch.") }
-        let releases = URL(fileURLWithPath: statePath).appendingPathComponent("releases")
-        try FileManager.default.createDirectory(at: releases, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let staging = releases.appendingPathComponent(UUID().uuidString + ".partial")
+        let state = URL(fileURLWithPath: statePath)
+        let stagingRoot = state.appendingPathComponent(".runtime-staging")
+        try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stateHandle = try RuntimeSweep(path: state.path)
+        _ = try RuntimeSweep(path: ".runtime-staging", parent: stateHandle)
+        let name = fresh ? "\(manifest.revision)-\(arch)-\(UUID().uuidString)" : manifest.revision
+        let staging = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        var preserve = false
         let compressed = staging.appendingPathExtension("tar.gz")
         let unpacked = staging.appendingPathExtension("tar")
-        defer { try? FileManager.default.removeItem(at: compressed); try? FileManager.default.removeItem(at: unpacked); try? FileManager.default.removeItem(at: staging) }
+        defer { try? FileManager.default.removeItem(at: compressed); try? FileManager.default.removeItem(at: unpacked); if !preserve { try? FileManager.default.removeItem(at: staging) } }
         try archive.write(to: compressed)
         try runTool("/usr/bin/gzip", ["-dc", compressed.path], output: unpacked)
         let size = try unpacked.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size < 1024*1024*1024 else { throw ManagerError.invalid("Expanded runtime exceeds the size limit.") }
         try inspectTar(Data(contentsOf: unpacked, options: .mappedIfSafe))
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let staged = staging.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Task.checkCancellation()
-        try runTool("/usr/bin/tar", ["-xf", unpacked.path, "-C", staging.path])
-        let identity = try JSONSerialization.jsonObject(with: Data(contentsOf: staging.appendingPathComponent("build-info.json"))) as? [String: Any]
-        let pkg = try JSONSerialization.jsonObject(with: Data(contentsOf: staging.appendingPathComponent("package.json"))) as? [String: Any]
-        guard identity?["version"] as? String == manifest.version, identity?["revision"] as? String == manifest.revision, pkg?["version"] as? String == manifest.version, pkg?["managedUpgradeProtocol"] as? Int == 1, FileManager.default.isExecutableFile(atPath: staging.appendingPathComponent("bin/node").path) else { throw ManagerError.invalid("Runtime build identity mismatch.") }
+        try runTool("/usr/bin/tar", ["-xf", unpacked.path, "-C", staged.path])
+        let identity = try JSONSerialization.jsonObject(with: Data(contentsOf: staged.appendingPathComponent("build-info.json"))) as? [String: Any]
+        let pkg = try JSONSerialization.jsonObject(with: Data(contentsOf: staged.appendingPathComponent("package.json"))) as? [String: Any]
+        guard identity?["version"] as? String == manifest.version, identity?["revision"] as? String == manifest.revision, pkg?["version"] as? String == manifest.version, pkg?["managedUpgradeProtocol"] as? Int == 1, FileManager.default.isExecutableFile(atPath: staged.appendingPathComponent("bin/node").path) else { throw ManagerError.invalid("Runtime build identity mismatch.") }
         try Task.checkCancellation()
-        try JSONEncoder().encode(manifest).write(to: staging.appendingPathComponent("runtime.json"))
-        try Data().write(to: staging.appendingPathComponent(".prepared"))
-        let destination = releases.appendingPathComponent(fresh ? "\(manifest.revision)-\(arch)-\(UUID().uuidString)" : manifest.revision)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            let saved = try JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: destination.appendingPathComponent("runtime.json")))
-            guard saved == manifest, FileManager.default.isExecutableFile(atPath: destination.appendingPathComponent("bin/node").path) else { throw ManagerError.invalid("The retained release has a different identity. Preserve it and inspect its metadata before retrying.") }
-            return destination.path
+        try JSONEncoder().encode(manifest).write(to: staged.appendingPathComponent("runtime.json"))
+        try Data().write(to: staged.appendingPathComponent(".prepared"))
+        if stageOnly { preserve = true; return staged.path }
+        let lease = RuntimeSelection()
+        try lease.acquire(state.appendingPathComponent("controller-lease.db"))
+        defer { withExtendedLifetime(lease) {} }
+        return try publish(staged.path, state: state)
+    }
+
+    static func publish(_ runtime: String, state: URL) throws -> String {
+        let source = URL(fileURLWithPath: runtime)
+        let transaction = source.deletingLastPathComponent()
+        guard transaction.deletingLastPathComponent().path == state.appendingPathComponent(".runtime-staging").path,
+              UUID(uuidString: transaction.lastPathComponent) != nil else { return runtime }
+        let releases = state.appendingPathComponent("releases")
+        let root = try RuntimeSweep(path: state.path)
+        if try root.entry("releases") == nil, mkdirat(root.fd, "releases", 0o700) != 0 {
+            throw RuntimeSweep.Failure.system(errno)
         }
-        try FileManager.default.moveItem(at: staging, to: destination)
+        let releasesHandle = try RuntimeSweep(path: "releases", parent: root)
+        let staging = try RuntimeSweep(path: ".runtime-staging", parent: root)
+        let transactionHandle = try RuntimeSweep(path: transaction.lastPathComponent, parent: staging)
+        let name = source.lastPathComponent
+        let destination = releases.appendingPathComponent(name)
+        _ = try RuntimeSweep(path: name, parent: transactionHandle)
+        if try releasesHandle.entry(name) != nil {
+            _ = try RuntimeSweep(path: name, parent: releasesHandle)
+            let saved = try Data(contentsOf: destination.appendingPathComponent("runtime.json"))
+            guard try JSONDecoder().decode(RuntimeManifest.self, from: saved) == JSONDecoder().decode(RuntimeManifest.self, from: Data(contentsOf: source.appendingPathComponent("runtime.json"))),
+                  FileManager.default.isExecutableFile(atPath: destination.appendingPathComponent("bin/node").path) else {
+                throw ManagerError.invalid("The retained release has a different identity.")
+            }
+        } else {
+            guard renameatx_np(transactionHandle.fd, name, releasesHandle.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw RuntimeSweep.Failure.system(errno)
+            }
+            _ = fsync(releasesHandle.fd)
+            _ = fsync(transactionHandle.fd)
+        }
         return destination.path
+    }
+
+    static func discardStaging(_ runtime: String, state: String) {
+        let transaction = URL(fileURLWithPath: runtime).deletingLastPathComponent()
+        guard transaction.deletingLastPathComponent().path == URL(fileURLWithPath: state).appendingPathComponent(".runtime-staging").path,
+              UUID(uuidString: transaction.lastPathComponent) != nil else { return }
+        guard let root = try? RuntimeSweep(path: state),
+              let staging = try? RuntimeSweep(path: ".runtime-staging", parent: root),
+              let identity = try? staging.entry(transaction.lastPathComponent) else { return }
+        try? staging.remove(transaction.lastPathComponent, expecting: RuntimeSweep.identity(identity))
     }
     static func runTool(_ executable: String, _ args: [String], output: URL? = nil) throws {
         let process = Process(); process.executableURL = URL(fileURLWithPath: executable); process.arguments = args

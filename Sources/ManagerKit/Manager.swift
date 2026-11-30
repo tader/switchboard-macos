@@ -262,6 +262,7 @@ import LocalAuthentication
                     return try await RuntimeInstaller.install(release: release, statePath: original.statePath) { progress in Task { @MainActor [weak self = self] in self?.reportProgress(progress) } }
                 }
                 let path = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+                defer { RuntimeInstaller.discardStaging(path, state: original.statePath) }
                 try Task.checkCancellation()
                 phase = "Verifying data and selecting runtime…"; onChange?()
                 // Selection is an indivisible operation: Quit waits for completion.
@@ -437,8 +438,12 @@ import LocalAuthentication
                         return try await RuntimeInstaller.install(release: release, statePath: state) { progress in Task { @MainActor in self?.reportProgress(progress) } }
                     }
                     let runtime = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+                    defer { RuntimeInstaller.discardStaging(runtime, state: state) }
                     try Task.checkCancellation()
-                    settings.runtimePath = runtime; settings.configured = true; try settings.save(settingsURL)
+                    let original = settings, file = settingsURL
+                    settings = try await Task.detached {
+                        try RuntimeSelection().select(runtime: runtime, settings: original, settingsURL: file)
+                    }.value
                 }
                 try Task.checkCancellation(); downloadProgress = nil; phase = "Starting…"; onChange?(); try launch()
             } catch is CancellationError { phase = "Stopped"; working = false; onChange?() }
@@ -503,7 +508,7 @@ import LocalAuthentication
                 if let runtime = startupRuntime {
                     startupRuntime = nil
                     guard phase == "Starting…" else { continue }
-                    if m["nativeRetention"] as? Bool != true {
+                    if m["nativeRetentionVersion"] as? Int != 2 {
                         RuntimeSelection.confirmStartup(settings: settings, runtime: runtime)
                     }
                 }

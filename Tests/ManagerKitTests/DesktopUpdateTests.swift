@@ -38,8 +38,15 @@ final class DesktopUpdateTests: XCTestCase {
         settings.browserURL = "http://127.0.0.1:\(settings.port)"
         let file = root.appendingPathComponent("settings.json"); try settings.save(file)
         let previousRuntime = try XCTUnwrap(settings.runtimePath)
+        let concurrentDownload = try RuntimeInstaller.extract(archive: archive, manifest: manifest,
+            statePath: state.path, fresh: true, stageOnly: true)
+        defer { RuntimeInstaller.discardStaging(concurrentDownload, state: state.path) }
+        XCTAssertTrue(concurrentDownload.contains("/.runtime-staging/"))
+        let obsolete = state.appendingPathComponent("backups/.fixture-obsolete")
+        try fm.createDirectory(at: obsolete.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("obsolete".utf8).write(to: obsolete)
         let manager = Manager(settingsURL: file)
-        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state, fresh: true) }
+        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state, fresh: true, stageOnly: true) }
         func waitForReady(_ manager: Manager) async throws {
             let deadline = Date().addingTimeInterval(60)
             while !manager.canOpenBrowser {
@@ -78,6 +85,17 @@ final class DesktopUpdateTests: XCTestCase {
             }
             try await waitForReady(manager)
             try await checkPolicy(reason: "ready")
+            let runtime = try XCTUnwrap(manager.settings.runtimePath)
+            if fm.fileExists(atPath: runtime + "/updater/native-sweep.node") {
+                let deadline = Date().addingTimeInterval(10)
+                while fm.fileExists(atPath: state.appendingPathComponent("runtime-retention.json").path) {
+                    if Date() > deadline { throw ManagerError.invalid("Live packaged cleanup did not finish.") }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
+                XCTAssertTrue(manager.isRunning)
+                try await checkPolicy(reason: "ready")
+            }
         } catch {
             manager.stop()
             while manager.isRunning || manager.working { try await Task.sleep(for: .milliseconds(100)) }
@@ -90,6 +108,9 @@ final class DesktopUpdateTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
         }
 
+        XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
+        XCTAssertTrue(fm.isExecutableFile(atPath: concurrentDownload + "/bin/node"))
+        XCTAssertTrue(try XCTUnwrap(manager.settings.runtimePath).hasPrefix(state.appendingPathComponent("releases").path + "/"))
         let success = state.appendingPathComponent("last-success.json")
         let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(pair["previous"], previousRuntime)

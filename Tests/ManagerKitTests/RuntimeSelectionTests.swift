@@ -89,6 +89,28 @@ final class RuntimeSelectionTests: XCTestCase {
         let recoveryRecord = RecoveryJob(job: ["id": recoveryID], previous: recoveryRuntime.path,
                                           target: recoveryRuntime.path, backup: recoveryBackup.path)
         try RuntimeSelection.atomic(recoveryRecord, to: recoveryFile)
+        let sentinel = root.appendingPathComponent("sentinel")
+        try Data("external".utf8).write(to: sentinel)
+        let staged = try directory("state/.runtime-staging/in-flight")
+        try Data("download".utf8).write(to: staged.appendingPathComponent("archive"))
+        let loose = state.appendingPathComponent("backups/.loose")
+        try Data("12345".utf8).write(to: loose)
+        let payload = unrelated.appendingPathComponent("payload")
+        try Data("abc".utf8).write(to: payload)
+        let externalLink = state.appendingPathComponent("releases/external-link")
+        let dangling = state.appendingPathComponent("releases/dangling")
+        let alias = state.appendingPathComponent("releases/recovery-alias")
+        try fm.createSymbolicLink(atPath: externalLink.path, withDestinationPath: sentinel.path)
+        try fm.createSymbolicLink(atPath: unrelated.appendingPathComponent("nested-link").path, withDestinationPath: sentinel.path)
+        try fm.createSymbolicLink(atPath: dangling.path, withDestinationPath: "missing")
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: recoveryRuntime.lastPathComponent)
+        struct AliasJob: Encodable { let job = ["id": "alias"]; let phase = "recovery-required"; let target: String }
+        try RuntimeSelection.atomic(AliasJob(target: alias.path), to: history.appendingPathComponent("alias.json"))
+        let replaced = try directory("state/releases/replaced")
+        func fixtureBytes() -> Int {
+            [loose, payload].reduce(0) { $0 + ((try? Data(contentsOf: $1).count) ?? 0) }
+        }
+        let beforeSweep = fixtureBytes()
         let coreJob = JobRecord(job: ["id": job], backup: oldBackup.path)
         try RuntimeSelection.atomic(coreJob, to: history.appendingPathComponent(job + ".json"))
         try RuntimeSelection.atomic(coreJob, to: state.appendingPathComponent("journal.json"))
@@ -134,7 +156,7 @@ final class RuntimeSelectionTests: XCTestCase {
         RuntimeSelection.finishRetention(settings: manager.settings) { target in
             // Leave a partially removed release that no longer has its marker.
             if target.deletingLastPathComponent().lastPathComponent == "releases" {
-                try fm.removeItem(at: target.appendingPathComponent(".prepared"))
+                try? fm.removeItem(at: target.appendingPathComponent(".prepared"))
                 throw CocoaError(.fileWriteUnknown)
             }
             try fm.removeItem(at: target)
@@ -146,6 +168,8 @@ final class RuntimeSelectionTests: XCTestCase {
         try RuntimeSelection.atomic(RecoveryJob(job: ["id": lateID], previous: failed.path,
                                                target: failed.path, backup: recoveryBackup.path),
                                     to: history.appendingPathComponent(lateID + ".json"))
+        try fm.removeItem(at: replaced)
+        try fm.createSymbolicLink(atPath: replaced.path, withDestinationPath: sentinel.path)
         let restarted = Manager(settingsURL: file)
         restarted.runtimeTokenReader = { nil }
         restarted.start()
@@ -153,15 +177,20 @@ final class RuntimeSelectionTests: XCTestCase {
         restarted.stop()
         try await waitUntil { !restarted.isRunning && !restarted.working }
         XCTAssertFalse(fm.fileExists(atPath: retention.path))
-        for item in [old, cancelled, oldBackup] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
-        for item in [active, previous, failed, recoveryRuntime, recoveryBackup, formerPath, lookalike, nativeLookalike, legacySnapshot, unrelated] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
+        for item in [old, cancelled, oldBackup, formerPath, lookalike, nativeLookalike, legacySnapshot, unrelated, loose] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
+        for item in [active, previous, failed, recoveryRuntime, recoveryBackup, staged] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
         let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(pair["release"], active.path)
         XCTAssertEqual(pair["previous"], previous.path)
         let remaining = try fm.contentsOfDirectory(atPath: state.appendingPathComponent("backups").path)
-        XCTAssertEqual(Set(remaining), Set([lookalike.lastPathComponent, nativeLookalike.lastPathComponent, legacySnapshot.lastPathComponent,
-            formerPath.lastPathComponent, recoveryBackup.lastPathComponent,
+        XCTAssertEqual(Set(remaining), Set([recoveryBackup.lastPathComponent,
             URL(fileURLWithPath: try XCTUnwrap(pair["backup"])).lastPathComponent]))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: state.appendingPathComponent("releases").path)),
+                       Set([active, previous, failed, recoveryRuntime, alias].map(\.lastPathComponent)))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: alias.path), recoveryRuntime.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data("external".utf8))
+        XCTAssertEqual(try Data(contentsOf: staged.appendingPathComponent("archive")), Data("download".utf8))
+        XCTAssertEqual(beforeSweep - fixtureBytes(), 8)
         let restored = root.appendingPathComponent("restored")
         try DataSnapshot.copyVerified(from: URL(fileURLWithPath: XCTUnwrap(pair["backup"])), to: restored)
         XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("switchboard.db")), original)
@@ -221,7 +250,7 @@ final class RuntimeSelectionTests: XCTestCase {
         // An older installer had no pending retention record to explain why the
         // selected release differs from the last confirmed release.
         try fm.removeItem(at: retention)
-        let legacyPair = ["release": candidate.path, "previous": noData.path, "backup": legacySnapshot.path]
+        let legacyPair = ["release": candidate.path, "previous": noData.path, "backup": recoveryBackup.path]
         try RuntimeSelection.atomic(legacyPair, to: state.appendingPathComponent("current.json"))
         let successor = try release("d")
         replacementManager.runtimeInstaller = { _ in successor.path }
@@ -232,7 +261,7 @@ final class RuntimeSelectionTests: XCTestCase {
         let unresolved = try JSONDecoder().decode(RuntimeSelection.Retention.self, from: Data(contentsOf: retention))
         XCTAssertEqual(unresolved.conflicts?.map(\.release), [candidate.path, active.path])
         XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success)), pair)
-        for artifact in [noData, candidate, previous, legacySnapshot] {
+        for artifact in [noData, candidate, previous, recoveryBackup] {
             XCTAssertTrue(fm.fileExists(atPath: artifact.path), artifact.path)
         }
 
@@ -261,6 +290,22 @@ final class RuntimeSelectionTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: recoveryBackup.path))
         XCTAssertTrue(fm.fileExists(atPath: recoveryRuntime.path))
     }
+    func testSweepDoesNotOpenLinkedRoots() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let state = root.appendingPathComponent("state")
+        let external = root.appendingPathComponent("external")
+        try fm.createDirectory(at: state, withIntermediateDirectories: true)
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        let sentinel = external.appendingPathComponent("sentinel")
+        try Data("untouched".utf8).write(to: sentinel)
+        try fm.createSymbolicLink(at: state.appendingPathComponent("releases"), withDestinationURL: external)
+        let handle = try RuntimeSweep(path: state.path)
+        XCTAssertThrowsError(try RuntimeSweep(path: "releases", parent: handle))
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data("untouched".utf8))
+    }
+
     func testReleaseCatalogueFiltersDraftsAndMarksMissingAssets() throws {
         let bytes = Data("""
         [{"draft":false,"tag_name":"v1.0.0-beta.1","prerelease":true,"assets":[]},
