@@ -36,8 +36,17 @@ final class DesktopUpdateTests: XCTestCase {
         var settings = Settings(); settings.dataPath = data.path; settings.statePath = state.path
         settings.runtimePath = affectedRuntime ?? fixedRuntime; settings.configured = true; settings.port = Int.random(in: 20000...50000)
         settings.browserURL = "http://127.0.0.1:\(settings.port)"
-        let file = root.appendingPathComponent("settings.json"); try settings.save(file)
         let previousRuntime = try XCTUnwrap(settings.runtimePath)
+        if affectedRuntime == nil {
+            // Simulate API A → B with stale native Settings (A) and a lost current pointer.
+            let stale = try RuntimeInstaller.extract(archive: archive, manifest: manifest,
+                statePath: state.path, fresh: true)
+            settings.runtimePath = stale
+            try RuntimeSelection.atomic(["release": fixedRuntime, "previous": stale],
+                                        to: state.appendingPathComponent("last-success.json"))
+            XCTAssertFalse(fm.fileExists(atPath: state.appendingPathComponent("current.json").path))
+        }
+        let file = root.appendingPathComponent("settings.json"); try settings.save(file)
         let concurrentDownload = try RuntimeInstaller.extract(archive: archive, manifest: manifest,
             statePath: state.path, fresh: true, stageOnly: true)
         defer { RuntimeInstaller.discardStaging(concurrentDownload, state: state.path) }

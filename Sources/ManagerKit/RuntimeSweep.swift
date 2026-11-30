@@ -54,6 +54,12 @@ final class RuntimeSweep {
         throw Failure.system(errno)
     }
 
+    func caseSensitive() throws -> Bool {
+        let value = fpathconf(fd, _PC_CASE_SENSITIVE)
+        guard value >= 0 else { throw Failure.unsafe }
+        return value != 0
+    }
+
     func names() throws -> [String] {
         let handle = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard handle >= 0 else { throw Failure.system(errno) }

@@ -28,6 +28,7 @@ final class RuntimeSelection {
         var conflicts: [RollbackRecord]?
         var started = false
         var sweepVersion: Int?
+        var sweepRoots: [String: String]?
         var sweep: [Artifact]?
     }
     struct RollbackRecord: Codable, Equatable {
@@ -109,10 +110,28 @@ final class RuntimeSelection {
         let previous: String?
         let target: String?
         let backup: String?
+
+        private enum Key: CodingKey { case job, phase, previous, target, backup }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: Key.self)
+            job = try values.decodeIfPresent(Job.self, forKey: .job)
+            let phase = try values.decode(String.self, forKey: .phase)
+            self.phase = phase
+            func reference(_ key: Key) throws -> String? {
+                if RuntimeSelection.terminal.contains(phase) {
+                    return try values.decodeIfPresent(String.self, forKey: key)
+                }
+                return values.contains(key) ? try values.decode(String.self, forKey: key) : nil
+            }
+            previous = try reference(.previous)
+            target = try reference(.target)
+            backup = try reference(.backup)
+        }
     }
 
     private static func pathKey(_ path: String) -> String {
-        path.precomposedStringWithCanonicalMapping.lowercased()
+        path.precomposedStringWithCanonicalMapping
     }
 
     private static func pathKeys(_ path: String) -> [String] {
@@ -138,17 +157,20 @@ final class RuntimeSelection {
         return keys.map(pathKey)
     }
 
-    private static func isKept(_ url: URL, by paths: [String]) -> Bool {
+    private static func isKept(_ url: URL, by paths: [String], caseSensitive: Bool) -> Bool {
         let key = pathKey(url.standardizedFileURL.path)
         let canonicalParent = url.deletingLastPathComponent().resolvingSymlinksInPath()
         let canonicalKey = pathKey(canonicalParent.appendingPathComponent(url.lastPathComponent).path)
-        return paths.contains { $0 == key || $0.hasPrefix(key + "/") ||
-            $0 == canonicalKey || $0.hasPrefix(canonicalKey + "/") }
+        func fold(_ value: String) -> String { caseSensitive ? value : value.lowercased() }
+        let keys = [key, canonicalKey].map(fold)
+        return paths.map(fold).contains { path in
+            keys.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
     }
 
-    private static func keptPaths(_ retention: Retention, state: URL, includeCurrent: Bool = true) throws -> [String] {
+    private static func keptPaths(_ retention: Retention, state: URL) throws -> [String] {
         var paths = [retention.release, retention.previous, retention.backup].compactMap { $0 }
-        if includeCurrent, let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")) {
+        if let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")) {
             paths.append(contentsOf: [current.release, current.previous, current.backup].compactMap { $0 })
         }
         let history = state.appendingPathComponent("history")
@@ -169,7 +191,11 @@ final class RuntimeSelection {
                 throw ManagerError.invalid("Invalid updater history record.")
             }
             if !terminal.contains(record.phase) {
-                paths.append(contentsOf: [record.previous, record.target, record.backup].compactMap { $0 })
+                let references = [record.previous, record.target, record.backup].compactMap { $0 }
+                guard record.previous != nil, references.allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else {
+                    throw ManagerError.invalid("Invalid unresolved updater reference.")
+                }
+                paths.append(contentsOf: references)
             }
         }
         return paths.flatMap(pathKeys)
@@ -184,18 +210,29 @@ final class RuntimeSelection {
         }
     }
 
-    private static func discover(_ state: URL, retention: Retention, includeCurrent: Bool = true) throws -> [Artifact] {
-        let kept = try keptPaths(retention, state: state, includeCurrent: includeCurrent)
-        let stateHandle = try RuntimeSweep(path: state.path)
+    private static func captureRoots(_ state: RuntimeSweep) -> [String: String] {
+        var roots: [String: String] = [:]
+        for name in ["backups", "releases"] {
+            if let root = sweepRoot(name, in: state) { roots[name] = RuntimeSweep.identity(root.info) }
+        }
+        return roots
+    }
+
+    private static func discover(_ state: URL, pinned: RuntimeSweep, roots: [String: String],
+                                 kept: [String]) throws -> [Artifact] {
         var plan: [Artifact] = []
         for name in ["backups", "releases"] {
-            guard let root = sweepRoot(name, in: stateHandle) else { continue }
+            guard let identity = roots[name], let root = sweepRoot(name, in: pinned) else { continue }
+            guard RuntimeSweep.identity(root.info) == identity else {
+                log.error("Skipping a substituted updater sweep root.")
+                continue
+            }
+            let caseSensitive = try root.caseSensitive()
             for child in try root.names() {
                 let relative = name + "/" + child
-                guard !isKept(state.appendingPathComponent(relative), by: kept),
+                guard !isKept(state.appendingPathComponent(relative), by: kept, caseSensitive: caseSensitive),
                       let info = try root.entry(child) else { continue }
-                plan.append(Artifact(path: relative, identity: RuntimeSweep.identity(info),
-                                     rootIdentity: RuntimeSweep.identity(root.info)))
+                plan.append(Artifact(path: relative, identity: RuntimeSweep.identity(info), rootIdentity: identity))
             }
         }
         return plan
@@ -228,7 +265,7 @@ final class RuntimeSelection {
             defer { withExtendedLifetime(ownership) {} }
             guard !fm.fileExists(atPath: state.appendingPathComponent("runtime-install.json").path),
                   var retention = try read(Retention.self, at: file), retention.started,
-                  retention.sweepVersion == nil || retention.sweepVersion == 2,
+                  retention.sweepVersion == nil || [2, 3].contains(retention.sweepVersion ?? 0),
                   retention.conflicts?.isEmpty ?? true,
                   let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")),
                   current.release == retention.release,
@@ -259,25 +296,38 @@ final class RuntimeSelection {
                   try inode(backupURL) == snapshot.inode,
                   try DataSnapshot.retentionDigest(backupURL) == snapshot.digest else { return }
             let kept = try keptPaths(retention, state: state)
-            if observed != replacement { try atomic(replacement, to: successFile) }
-            if retention.sweep == nil {
-                retention.sweepVersion = 2
-                retention.sweep = try discover(state, retention: retention)
-                try atomic(retention, to: file)
+            // Version 2 only recorded roots that had planned children.
+            var roots = retention.sweepRoots ?? [:]
+            if retention.sweepVersion == 2 {
+                for entry in retention.sweep ?? [] {
+                    guard let part = entry.path.split(separator: "/").first else { continue }
+                    let root = String(part)
+                    guard roots[root] == nil || roots[root] == entry.rootIdentity else {
+                        throw ManagerError.invalid("Conflicting updater sweep roots.")
+                    }
+                    roots[root] = entry.rootIdentity
+                }
             }
+            guard !roots.isEmpty else { return }
+            retention.sweepVersion = 3
+            retention.sweepRoots = roots
+            retention.sweep = try discover(state, pinned: pinned, roots: roots, kept: kept)
+            try atomic(retention, to: file)
+            if observed != replacement { try atomic(replacement, to: successFile) }
             var unfinished: [Artifact] = []
             for artifact in retention.sweep ?? [] {
                 let parts = artifact.path.split(separator: "/", omittingEmptySubsequences: false)
                 guard parts.count == 2, ["backups", "releases"].contains(parts[0]),
                       !parts[1].contains("\0"), !["", ".", ".."].contains(parts[1]) else { continue }
                 let target = state.appendingPathComponent(artifact.path)
-                guard !isKept(target, by: kept), let root = sweepRoot(String(parts[0]), in: pinned) else { continue }
+                guard let root = sweepRoot(String(parts[0]), in: pinned) else { continue }
                 guard RuntimeSweep.identity(root.info) == artifact.rootIdentity else {
                     log.error("Skipping a substituted updater sweep root.")
                     continue
                 }
                 do {
-                    guard let info = try root.entry(String(parts[1])) else { continue }
+                    guard try !isKept(target, by: kept, caseSensitive: root.caseSensitive()),
+                          let info = try root.entry(String(parts[1])) else { continue }
                     let identity = RuntimeSweep.identity(info)
                     guard identity == artifact.identity else {
                         // Persist the new identity before any subsequent removal.
@@ -303,12 +353,23 @@ final class RuntimeSelection {
         }
     }
     static func selectedRuntime(_ settings: Settings) throws -> String? {
-        let current = URL(fileURLWithPath: settings.statePath).appendingPathComponent("current.json")
-        guard FileManager.default.fileExists(atPath: current.path) else { return settings.runtimePath }
-        guard let selected = try read(RollbackRecord.self, at: current)?.release else {
-            throw ManagerError.invalid("The selected runtime metadata needs repair.")
+        let state = URL(fileURLWithPath: settings.statePath)
+        if let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")) {
+            return current.release
         }
-        return selected
+        // The API updater can advance the confirmed runtime without changing
+        // native Settings. A missing pointer must not select stale Settings.
+        if let confirmed = try read(RollbackRecord.self, at: state.appendingPathComponent("last-success.json")) {
+            let release = URL(fileURLWithPath: confirmed.release)
+            let manifest = try read(RuntimeManifest.self, at: release.appendingPathComponent("runtime.json"))
+            guard confirmed.release.hasPrefix("/"), let manifest,
+                  FileManager.default.isExecutableFile(atPath: release.appendingPathComponent("bin/node").path) else {
+                throw ManagerError.invalid("The confirmed runtime needs recovery before selection.")
+            }
+            try manifest.validate(version: manifest.version, revision: manifest.revision, arch: RuntimeInstaller.arch)
+            return confirmed.release
+        }
+        return settings.runtimePath
     }
     static func supportsPreviews(_ runtime: String) throws -> Bool {
         let build = URL(fileURLWithPath: runtime).appendingPathComponent("build-info.json")
@@ -385,6 +446,10 @@ final class RuntimeSelection {
     func select(runtime: String, settings: Settings, settingsURL: URL) throws -> Settings {
         let fm = FileManager.default, state = URL(fileURLWithPath: settings.statePath), data = URL(fileURLWithPath: settings.dataPath)
         try acquire(state.appendingPathComponent("controller-lease.db"))
+        let pinned = try RuntimeSweep(path: state.path)
+        guard try pinned.entry("runtime-install.json") == nil else {
+            throw ManagerError.invalid("Resolve the existing native installation journal before selecting another runtime.")
+        }
         let coreJournal = state.appendingPathComponent("journal.json")
         let coreRecord = try Self.read(CoreJob.self, at: coreJournal)
         if let coreRecord, !Self.terminal.contains(coreRecord.phase) {
@@ -392,10 +457,13 @@ final class RuntimeSelection {
         }
         // Reinstall can repair a broken pointer. Keep its artifacts if we cannot
         // identify the previous runtime with confidence.
-        let previous = try? Self.selectedRuntime(settings)
+        let previous = try Self.selectedRuntime(settings)
         let earlier = try Self.read(Retention.self, at: Self.retentionFile(state))
         let confirmed = try Self.read(RollbackRecord.self, at: state.appendingPathComponent("last-success.json"))
         let selection = try? Self.read(RollbackRecord.self, at: state.appendingPathComponent("current.json"))
+        if selection == nil, let earlier, earlier.release != previous {
+            throw ManagerError.invalid("Reconcile the missing runtime pointer with the existing Settings update before installing.")
+        }
         var backupPath: String?
         var snapshot: SnapshotReceipt?
         if fm.fileExists(atPath: data.path) {
@@ -459,8 +527,8 @@ final class RuntimeSelection {
             baseline: confirmed,
             conflicts: conflicts.isEmpty ? nil : conflicts)
         if conflicts.isEmpty, retention.previous != nil, retention.backup != nil {
-            retention.sweepVersion = 2
-            retention.sweep = try? Self.discover(state, retention: retention, includeCurrent: false)
+            retention.sweepVersion = 3
+            retention.sweepRoots = Self.captureRoots(pinned)
         }
         try Self.atomic(Pending(runtime: runtime, settings: next, retention: retention), to: state.appendingPathComponent("runtime-install.json"))
         var recovered = settings; try Self.recover(settingsURL: settingsURL, settings: &recovered, ownLease: false)

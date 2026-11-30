@@ -508,7 +508,7 @@ import LocalAuthentication
                 if let runtime = startupRuntime {
                     startupRuntime = nil
                     guard phase == "Starting…" else { continue }
-                    if m["nativeRetentionVersion"] as? Int != 2 {
+                    if m["nativeRetentionVersion"] as? Int != 3 {
                         RuntimeSelection.confirmStartup(settings: settings, runtime: runtime)
                     }
                 }
