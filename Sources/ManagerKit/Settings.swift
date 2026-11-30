@@ -78,7 +78,8 @@ public enum Relocation {
         catch { try? FileManager.default.removeItem(at: to); throw error }
     }
     static func stateMetadataFiles(at root: URL) -> [URL] {
-        [root.appendingPathComponent("current.json"), root.appendingPathComponent("journal.json"), root.appendingPathComponent("last-success.json")] +
+        [root.appendingPathComponent("current.json"), root.appendingPathComponent("journal.json"), root.appendingPathComponent("last-success.json"),
+         root.appendingPathComponent("runtime-retention.json")] +
         ((try? FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("history"), includingPropertiesForKeys: nil)) ?? [])
     }
     public static func rebaseState(at root: URL, oldState: String, newState: String, oldData: String, newData: String) throws {

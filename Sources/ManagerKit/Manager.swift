@@ -213,6 +213,7 @@ import LocalAuthentication
     public let settingsURL: URL
     private var serverSession = UUID()
     private var supervisor: Process?
+    private var startupRuntime: String?
     private var input: FileHandle?
     private var poll: Timer?
     private var outputBuffer = Data()
@@ -254,12 +255,14 @@ import LocalAuthentication
             }
             do {
                 try original.validate()
+                await Task.detached { RuntimeSelection.finishRetention(settings: original) }.value
                 let installer = runtimeInstaller
                 let download = Task.detached {
                     if let installer { return try await installer(original.statePath) }
                     return try await RuntimeInstaller.install(release: release, statePath: original.statePath) { progress in Task { @MainActor [weak self = self] in self?.reportProgress(progress) } }
                 }
                 let path = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+                defer { RuntimeInstaller.discardStaging(path, state: original.statePath) }
                 try Task.checkCancellation()
                 phase = "Verifying data and selecting runtime…"; onChange?()
                 // Selection is an indivisible operation: Quit waits for completion.
@@ -421,6 +424,9 @@ import LocalAuthentication
             do {
                 try Task.checkCancellation()
                 try settings.validate()
+                let original = settings
+                await Task.detached { RuntimeSelection.finishRetention(settings: original) }.value
+                try Task.checkCancellation()
                 if settings.runtimePath == nil {
                     let state = settings.statePath
                     let installer = runtimeInstaller
@@ -432,8 +438,12 @@ import LocalAuthentication
                         return try await RuntimeInstaller.install(release: release, statePath: state) { progress in Task { @MainActor in self?.reportProgress(progress) } }
                     }
                     let runtime = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+                    defer { RuntimeInstaller.discardStaging(runtime, state: state) }
                     try Task.checkCancellation()
-                    settings.runtimePath = runtime; settings.configured = true; try settings.save(settingsURL)
+                    let original = settings, file = settingsURL
+                    settings = try await Task.detached {
+                        try RuntimeSelection().select(runtime: runtime, settings: original, settingsURL: file)
+                    }.value
                 }
                 try Task.checkCancellation(); downloadProgress = nil; phase = "Starting…"; onChange?(); try launch()
             } catch is CancellationError { phase = "Stopped"; working = false; onChange?() }
@@ -461,17 +471,25 @@ import LocalAuthentication
             }
         }
         process.terminationHandler = { [weak self] _ in Task { @MainActor [weak self] in
-            guard let self, self.serverSession == session else { return }; self.poll?.invalidate(); self.poll = nil; self.input = nil; self.supervisor = nil; self.phase = "Stopped"; self.working = false; self.paired = false; self.administratorReady = false; self.resetAccountSession(); self.onChange?(); self.onStopped?()
+            guard let self, self.serverSession == session else { return }
+            self.poll?.invalidate(); self.poll = nil; self.input = nil
+            self.startupRuntime = nil
+            self.working = true
+            let original = self.settings
+            await Task.detached { RuntimeSelection.finishRetention(settings: original) }.value
+            guard self.serverSession == session else { return }
+            self.supervisor = nil; self.phase = "Stopped"; self.working = false; self.paired = false
+            self.administratorReady = false; self.resetAccountSession(); self.onChange?(); self.onStopped?()
         } }
         var serverEnv = ["SWITCHBOARD_HOST": settings.host, "SWITCHBOARD_PORT": String(settings.port), "SWITCHBOARD_PUBLIC_URL": settings.appURL, "SWITCHBOARD_LOCAL_ACCOUNT_RECOVERY": "1"]
         if let token = try runtimeTokenReader() { serverEnv["SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN"] = token }
-        try process.run(); supervisor = process; input = incoming.fileHandleForWriting
+        try process.run(); supervisor = process; input = incoming.fileHandleForWriting; startupRuntime = runtime
         send(["action": "start", "settings": ["instance": "local-manager", "mode": "runtime", "dataDir": settings.dataPath, "stateDir": settings.statePath, "initialRelease": runtime, "runtimePreviewLifecycle": true, "appUrl": settings.appURL, "env": serverEnv]])
         poll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor [weak self] in self?.expireStatus(); self?.send(["action": "status"]) } }
     }
     public func log(_ event: String) {
         // Fixed operational labels only; never log pipe payloads or bootstrap links.
-        guard ["started", "stopped", "paired", "error", "server-failed", "finishing", "window-visible", "window-hidden"].contains(event) else { return }
+        guard ["started", "stopped", "paired", "error", "server-failed", "finishing", "retention-warning", "window-visible", "window-hidden"].contains(event) else { return }
         let directory = URL(fileURLWithPath: settings.statePath)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent("manager.log")
@@ -486,7 +504,15 @@ import LocalAuthentication
             guard let m = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let event = m["event"] as? String else { continue }
             if event != "status" && event != "accepted" { log(event) }
             switch event {
-            case "started": invalidateStatus(); phase = "Running"; working = false
+            case "started":
+                if let runtime = startupRuntime {
+                    startupRuntime = nil
+                    guard phase == "Starting…" else { continue }
+                    if m["nativeRetentionVersion"] as? Int != 3 {
+                        RuntimeSelection.confirmStartup(settings: settings, runtime: runtime)
+                    }
+                }
+                invalidateStatus(); phase = "Running"; working = false
                 accountCapabilities = m["accountCapabilities"] as? [String] ?? []
                 if wantsRecovery { loadRecoveryAccounts() }
                 if let url = m["setupUrl"] as? String, !setupOpened, let target = URL(string: url), target.scheme == "http", target.host == URL(string: settings.appURL)?.host, target.port == settings.port, target.path == "/invite", target.user == nil, target.password == nil, target.fragment?.isEmpty == false { setupOpened = true; setupURL = target; NSWorkspace.shared.open(target) }
@@ -501,7 +527,7 @@ import LocalAuthentication
                 updateState = (m["job"] as? [String: Any])?["state"] as? String ?? ""
             case "paired": paired = true
             case "finishing": invalidateStatus(); phase = "Finishing update before quitting…"
-            case "stopped": invalidateStatus(); phase = "Stopped"; working = false
+            case "stopped": invalidateStatus(); phase = "Stopped"; working = supervisor != nil
             case "server-failed": invalidateStatus(); error = m["message"] as? String; phase = "Stopping…"
             case "error": invalidateStatus(); error = m["message"] as? String ?? "The action could not complete."; if phase != "Running" { stop() }
             default: break

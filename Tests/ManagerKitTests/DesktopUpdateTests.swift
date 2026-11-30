@@ -36,10 +36,39 @@ final class DesktopUpdateTests: XCTestCase {
         var settings = Settings(); settings.dataPath = data.path; settings.statePath = state.path
         settings.runtimePath = affectedRuntime ?? fixedRuntime; settings.configured = true; settings.port = Int.random(in: 20000...50000)
         settings.browserURL = "http://127.0.0.1:\(settings.port)"
+        let previousRuntime = try XCTUnwrap(settings.runtimePath)
+        if affectedRuntime == nil {
+            // Simulate API A → B with stale native Settings (A) and a lost current pointer.
+            let stale = try RuntimeInstaller.extract(archive: archive, manifest: manifest,
+                statePath: state.path, fresh: true)
+            settings.runtimePath = stale
+            try RuntimeSelection.atomic(["release": fixedRuntime, "previous": stale],
+                                        to: state.appendingPathComponent("last-success.json"))
+            XCTAssertFalse(fm.fileExists(atPath: state.appendingPathComponent("current.json").path))
+        }
         let file = root.appendingPathComponent("settings.json"); try settings.save(file)
+        let concurrentDownload = try RuntimeInstaller.extract(archive: archive, manifest: manifest,
+            statePath: state.path, fresh: true, stageOnly: true)
+        defer { RuntimeInstaller.discardStaging(concurrentDownload, state: state.path) }
+        XCTAssertTrue(concurrentDownload.contains("/.runtime-staging/"))
+        let transfer = URL(fileURLWithPath: concurrentDownload).deletingLastPathComponent()
+            .appendingPathComponent("transfer.partial")
+        try Data().write(to: transfer)
+        let writer = Task.detached {
+            let stream = try FileHandle(forWritingTo: transfer)
+            defer { try? stream.close() }
+            while !Task.isCancelled {
+                try stream.write(contentsOf: Data([42]))
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        defer { writer.cancel() }
+        let obsolete = state.appendingPathComponent("backups/.fixture-obsolete")
+        try fm.createDirectory(at: obsolete.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("obsolete".utf8).write(to: obsolete)
         let manager = Manager(settingsURL: file)
-        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state) }
-        func waitForReady() async throws {
+        manager.runtimeInstaller = { state in try RuntimeInstaller.extract(archive: archive, manifest: manifest, statePath: state, fresh: true, stageOnly: true) }
+        func waitForReady(_ manager: Manager) async throws {
             let deadline = Date().addingTimeInterval(60)
             while !manager.canOpenBrowser {
                 if let error = manager.error { throw ManagerError.invalid(error) }
@@ -64,28 +93,129 @@ final class DesktopUpdateTests: XCTestCase {
         do {
             if affectedRuntime != nil {
                 manager.start()
-                try await waitForReady()
+                try await waitForReady(manager)
                 try await checkPolicy(reason: "restore-unsupported")
             }
             manager.installRuntime(RuntimeRelease(tag: "v" + manifest.version, prerelease: false, available: true))
             // The old runtime may still be ready while the manager stops it for installation.
             let deadline = Date().addingTimeInterval(60)
-            while !manager.canOpenBrowser || manager.settings.runtimePath == affectedRuntime {
+            while !manager.canOpenBrowser || manager.settings.runtimePath == previousRuntime {
                 if let error = manager.error { throw ManagerError.invalid(error) }
                 if Date() > deadline { throw ManagerError.invalid("Repair did not start the selected runtime automatically.") }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            try await waitForReady()
+            try await waitForReady(manager)
             try await checkPolicy(reason: "ready")
+            let runtime = try XCTUnwrap(manager.settings.runtimePath)
+            if fm.fileExists(atPath: runtime + "/updater/native-sweep.node") {
+                let deadline = Date().addingTimeInterval(10)
+                while fm.fileExists(atPath: state.appendingPathComponent("runtime-retention.json").path) {
+                    if Date() > deadline { throw ManagerError.invalid("Live packaged cleanup did not finish.") }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
+                XCTAssertTrue(manager.isRunning)
+                try await checkPolicy(reason: "ready")
+            }
         } catch {
             manager.stop()
             while manager.isRunning || manager.working { try await Task.sleep(for: .milliseconds(100)) }
             throw error
         }
-        manager.stop()
-        let stopDeadline = Date().addingTimeInterval(15)
-        while manager.isRunning || manager.working {
-            if Date() > stopDeadline { return XCTFail("Owned server did not stop") }
+        func stopManager() async throws {
+            manager.stop()
+            let deadline = Date().addingTimeInterval(15)
+            while manager.isRunning || manager.working {
+                if Date() > deadline { throw ManagerError.invalid("Owned server did not stop.") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        let runtime = try XCTUnwrap(manager.settings.runtimePath)
+        if fm.fileExists(atPath: runtime + "/updater/native-sweep.node") {
+            try await stopManager()
+        } else {
+            // The old supervisor leaves finalization to Swift. Deny directory
+            // reads after selection pins the root, while allowing traversal.
+            let releases = state.appendingPathComponent("releases")
+            let intent = state.appendingPathComponent("runtime-retention.json")
+            func pending() throws -> RuntimeSelection.Retention {
+                try JSONDecoder().decode(RuntimeSelection.Retention.self, from: Data(contentsOf: intent))
+            }
+            let rootIdentity = try XCTUnwrap(pending().sweepRoots?["releases"])
+            // The existing fixture's obsolete file lives in backups. Put an
+            // additional obsolete entry in the temporarily unreadable root.
+            let blocked = releases.appendingPathComponent("blocked-obsolete")
+            try Data("obsolete".utf8).write(to: blocked)
+            try fm.setAttributes([.posixPermissions: 0o100], ofItemAtPath: releases.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: releases.path) }
+            XCTAssertThrowsError(try fm.contentsOfDirectory(atPath: releases.path))
+            try await stopManager()
+            let confirmed = state.appendingPathComponent("last-success.json")
+            let published = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: confirmed))
+            XCTAssertEqual(published["previous"], previousRuntime)
+            XCTAssertEqual(published["release"], runtime)
+            XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(published["backup"])))
+            XCTAssertTrue(fm.fileExists(atPath: blocked.path))
+            XCTAssertEqual(try pending().sweepRoots?["releases"], rootIdentity)
+            manager.start()
+            do {
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                XCTAssertEqual(try pending().sweepRoots?["releases"], rootIdentity)
+            } catch {
+                try await stopManager()
+                throw error
+            }
+            try await stopManager()
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: releases.path)
+            manager.start()
+            do {
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                XCTAssertFalse(fm.fileExists(atPath: blocked.path))
+                XCTAssertFalse(fm.fileExists(atPath: intent.path))
+            } catch {
+                try await stopManager()
+                throw error
+            }
+            try await stopManager()
+        }
+
+        XCTAssertFalse(fm.fileExists(atPath: obsolete.path))
+        XCTAssertTrue(fm.isExecutableFile(atPath: concurrentDownload + "/bin/node"))
+        XCTAssertGreaterThan(try Data(contentsOf: transfer).count, 0)
+        XCTAssertTrue(try XCTUnwrap(manager.settings.runtimePath).hasPrefix(state.appendingPathComponent("releases").path + "/"))
+        let success = state.appendingPathComponent("last-success.json")
+        let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+        XCTAssertEqual(pair["previous"], previousRuntime)
+        XCTAssertEqual(pair["release"], manager.settings.runtimePath)
+        let snapshot = URL(fileURLWithPath: try XCTUnwrap(pair["backup"]))
+        let restored = root.appendingPathComponent("restored-data")
+        try DataSnapshot.copyVerified(from: snapshot, to: restored)
+        XCTAssertEqual(try DataSnapshot.retentionDigest(restored), try DataSnapshot.retentionDigest(snapshot))
+        var rollback = settings
+        rollback.runtimePath = try XCTUnwrap(pair["previous"])
+        rollback.dataPath = restored.path
+        rollback.statePath = root.appendingPathComponent("restored-state").path
+        let rollbackFile = root.appendingPathComponent("restored-settings.json")
+        try rollback.save(rollbackFile)
+        let rollbackManager = Manager(settingsURL: rollbackFile)
+        rollbackManager.start()
+        do {
+            try await waitForReady(rollbackManager)
+            // The original session and saved policy prove the restored server can
+            // open the database and use the complete snapshot.
+            try await checkPolicy(reason: affectedRuntime == nil ? "ready" : "restore-unsupported")
+        } catch {
+            rollbackManager.stop()
+            while rollbackManager.isRunning || rollbackManager.working { try await Task.sleep(for: .milliseconds(100)) }
+            throw error
+        }
+        rollbackManager.stop()
+        let rollbackStopDeadline = Date().addingTimeInterval(15)
+        while rollbackManager.isRunning || rollbackManager.working {
+            if Date() > rollbackStopDeadline { return XCTFail("Restored server did not stop") }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
