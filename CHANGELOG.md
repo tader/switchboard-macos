@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.6.1...switchboard-macos-v0.6.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* release macOS updater retention and rollback ([#21](https://github.com/tader/switchboard-macos/issues/21)) ([736a410](https://github.com/tader/switchboard-macos/commit/736a4105072691cac7bca42fd37fe906006414ca))
+
 ## [0.6.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.6.0...switchboard-macos-v0.6.1) (2026-11-27)
 
 
