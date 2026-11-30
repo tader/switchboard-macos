@@ -67,6 +67,13 @@ After a Settings update starts successfully, compatible runtimes reclaim obsolet
 
 Before normal operation opens, startup failure automatically restores the complete snapshot and previous runtime. After opening, automatic restoration is disabled because it could discard new writes or repeat external actions. If Settings shows `recovery-required`, stop the app and preserve both current folders before making a recovery decision. The journal identifies the matching previous runtime and snapshot. Restore a complete snapshot to a new data folder, then select that folder while stopped; retain the failed data and original journal. Select a compatible runtime using the recorded `current.json` release pointer only as an explicit owner recovery step, and archive the active journal after recording that decision. Never combine a database with another snapshot's encryption key. External effects cannot be undone by restoring local files.
 
+### Reconcile conflicting rollback records
+
+1. Quit Switchboard and confirm the local server and supervisor are stopped. Make an independent, private copy of the entire data and updater folders, including `current.json`, `last-success.json`, and `runtime-retention.json`. If `runtime-install.json` exists or `journal.json` describes unresolved recovery, resolve that installation or job first.
+2. Identify the coherent confirmed pair in `last-success.json` and check that the release, predecessor, and snapshot it names still exist. Verify that the intended active data belongs to the confirmed release. If the selected runtime has already written newer data, preserve those writes and recover a compatible data copy before proceeding. The rollback snapshot belongs to the **previous** release in the record.
+3. In the updater folder, replace `current.json` atomically with an owner-only JSON file containing the confirmed release from `last-success.json` as its `release` value. Leave the coherent `last-success.json` in place. Move `runtime-retention.json` to the private recovery archive outside the updater folder to acknowledge the abandoned selection. Keep the archive until recovery is verified.
+4. Start Switchboard, confirm the server is ready, and verify the restored data in the browser. Then install the next release through Settings. After successful startup, check that `last-success.json` identifies the new release and its matching rollback pair.
+
 ## App updates
 
 In Settings → Updates, **Mac app** is the menu bar app on your Mac; **Server** runs Switchboard in your browser. Both update controls live here, side by side when space permits and stacked in a narrow window.

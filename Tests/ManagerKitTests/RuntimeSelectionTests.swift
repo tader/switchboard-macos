@@ -67,6 +67,28 @@ final class RuntimeSelectionTests: XCTestCase {
         let legacySnapshot = root.appendingPathComponent("state/backups/native-" + UUID().uuidString)
         try DataSnapshot.copyVerified(from: data, to: legacySnapshot)
         try fm.copyItem(at: legacySnapshot, to: nativeLookalike)
+        try RuntimeSelection.atomic(["job": ["id": job]], to: oldBackup.appendingPathComponent("update-control.json"))
+        let formerID = String(repeating: "2", count: 32)
+        let formerPath = try directory("state/backups/" + formerID)
+        try original.write(to: formerPath.appendingPathComponent("switchboard.db"))
+        try RuntimeSelection.atomic(["job": ["id": "different-job"]], to: formerPath.appendingPathComponent("update-control.json"))
+        try RuntimeSelection.atomic(JobRecord(job: ["id": formerID], backup: formerPath.path),
+                                    to: history.appendingPathComponent(formerID + ".json"))
+        let recoveryRuntime = try release("0")
+        let recoveryID = String(repeating: "3", count: 32)
+        let recoveryBackup = try directory("state/backups/" + recoveryID)
+        try RuntimeSelection.atomic(["job": ["id": recoveryID]], to: recoveryBackup.appendingPathComponent("update-control.json"))
+        struct RecoveryJob: Encodable {
+            let job: [String: String]
+            let phase = "recovery-required"
+            let previous: String
+            let target: String
+            let backup: String
+        }
+        let recoveryFile = history.appendingPathComponent(recoveryID + ".json")
+        let recoveryRecord = RecoveryJob(job: ["id": recoveryID], previous: recoveryRuntime.path,
+                                          target: recoveryRuntime.path, backup: recoveryBackup.path)
+        try RuntimeSelection.atomic(recoveryRecord, to: recoveryFile)
         let coreJob = JobRecord(job: ["id": job], backup: oldBackup.path)
         try RuntimeSelection.atomic(coreJob, to: history.appendingPathComponent(job + ".json"))
         try RuntimeSelection.atomic(coreJob, to: state.appendingPathComponent("journal.json"))
@@ -118,6 +140,12 @@ final class RuntimeSelectionTests: XCTestCase {
             try fm.removeItem(at: target)
         }
         XCTAssertTrue(fm.fileExists(atPath: retention.path))
+        // A job can become recovery-required after a plan was written. Its
+        // prepared target is still listed in that plan at restart.
+        let lateID = String(repeating: "4", count: 32)
+        try RuntimeSelection.atomic(RecoveryJob(job: ["id": lateID], previous: failed.path,
+                                               target: failed.path, backup: recoveryBackup.path),
+                                    to: history.appendingPathComponent(lateID + ".json"))
         let restarted = Manager(settingsURL: file)
         restarted.runtimeTokenReader = { nil }
         restarted.start()
@@ -125,13 +153,14 @@ final class RuntimeSelectionTests: XCTestCase {
         restarted.stop()
         try await waitUntil { !restarted.isRunning && !restarted.working }
         XCTAssertFalse(fm.fileExists(atPath: retention.path))
-        for item in [old, failed, cancelled, oldBackup] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
-        for item in [active, previous, lookalike, nativeLookalike, legacySnapshot, unrelated] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
+        for item in [old, cancelled, oldBackup] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
+        for item in [active, previous, failed, recoveryRuntime, recoveryBackup, formerPath, lookalike, nativeLookalike, legacySnapshot, unrelated] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
         let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(pair["release"], active.path)
         XCTAssertEqual(pair["previous"], previous.path)
         let remaining = try fm.contentsOfDirectory(atPath: state.appendingPathComponent("backups").path)
         XCTAssertEqual(Set(remaining), Set([lookalike.lastPathComponent, nativeLookalike.lastPathComponent, legacySnapshot.lastPathComponent,
+            formerPath.lastPathComponent, recoveryBackup.lastPathComponent,
             URL(fileURLWithPath: try XCTUnwrap(pair["backup"])).lastPathComponent]))
         let restored = root.appendingPathComponent("restored")
         try DataSnapshot.copyVerified(from: URL(fileURLWithPath: XCTUnwrap(pair["backup"])), to: restored)
@@ -206,6 +235,31 @@ final class RuntimeSelectionTests: XCTestCase {
         for artifact in [noData, candidate, previous, legacySnapshot] {
             XCTAssertTrue(fm.fileExists(atPath: artifact.path), artifact.path)
         }
+
+        // Apply the documented owner procedure. The existing last-success pair
+        // is coherent and this fixture has a compatible copy of its active data.
+        let recoveryArchive = try directory("owner-recovery-archive")
+        let currentFile = state.appendingPathComponent("current.json")
+        try fm.copyItem(at: state, to: recoveryArchive.appendingPathComponent("state"))
+        try DataSnapshot.copyVerified(from: recoveredData, to: recoveryArchive.appendingPathComponent("data"))
+        try RuntimeSelection.atomic(["release": try XCTUnwrap(pair["release"])], to: currentFile)
+        try fm.moveItem(at: retention, to: recoveryArchive.appendingPathComponent("runtime-retention.json"))
+        let reconciled = Manager(settingsURL: file)
+        reconciled.runtimeTokenReader = { nil }
+        reconciled.start()
+        try await waitUntil { reconciled.phase == "Running" }
+        let next = try release("1")
+        reconciled.runtimeInstaller = { _ in next.path }
+        reconciled.installRuntime(selection)
+        try await waitUntil { reconciled.phase == "Running" && reconciled.settings.runtimePath == next.path }
+        reconciled.stop()
+        try await waitUntil { !reconciled.isRunning && !reconciled.working }
+        let reconciledPair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+        XCTAssertEqual(reconciledPair["release"], next.path)
+        XCTAssertEqual(reconciledPair["previous"], active.path)
+        XCTAssertFalse(fm.fileExists(atPath: retention.path))
+        XCTAssertTrue(fm.fileExists(atPath: recoveryBackup.path))
+        XCTAssertTrue(fm.fileExists(atPath: recoveryRuntime.path))
     }
     func testReleaseCatalogueFiltersDraftsAndMarksMissingAssets() throws {
         let bytes = Data("""
