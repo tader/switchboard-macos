@@ -486,7 +486,6 @@ import LocalAuthentication
             let original = self.settings
             await Task.detached { RuntimeSelection.finishRetention(settings: original) }.value
             guard self.serverSession == session else { return }
-            self.serverSession = nil
             self.supervisor = nil; self.phase = "Stopped"; self.working = false; self.paired = false
             self.administratorReady = false; self.resetAccountSession(); self.onChange?(); self.onStopped?()
         } }

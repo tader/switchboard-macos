@@ -29,6 +29,26 @@ final class PublicSharingIPCTests: XCTestCase {
         }
     }
 
+    @MainActor func testNativeStatusPreservesLocalReadinessWhenSharingIsUnavailable() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
+        manager.phase = "Running"
+        manager.receive(try JSONSerialization.data(withJSONObject: status()) + Data([10]))
+        XCTAssertEqual(manager.publicSharingIPC.capability?.instance, "fixture-instance")
+        XCTAssertTrue(manager.canOpenBrowser)
+
+        let superseded = status(Self.current, ["protocol": 1, "priorityStop": true])
+        manager.receive(try JSONSerialization.data(withJSONObject: superseded) + Data([10]))
+        XCTAssertNil(manager.publicSharingIPC.capability)
+        XCTAssertTrue(manager.canOpenBrowser)
+        do {
+            _ = try await manager.sharingCommand("prepare", mode: .instant)
+            XCTFail("An unsupported bridge accepted an Instant prepare")
+        } catch {
+            XCTAssertEqual(error as? PublicSharingIPCError, .unavailable)
+        }
+    }
+
     func testOriginsRequireExactHTTPSAuthorities() throws {
         for origin in [
             "https://x.y.trycloudflare.com", "https://x.trycloudflare.com:443",
