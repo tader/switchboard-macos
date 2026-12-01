@@ -67,6 +67,8 @@ After a Settings update starts successfully, compatible runtimes reclaim obsolet
 
 Before normal operation opens, startup failure automatically restores the complete snapshot and previous runtime. After opening, automatic restoration is disabled because it could discard new writes or repeat external actions. If Settings shows `recovery-required`, stop the app and preserve both current folders before making a recovery decision. The journal identifies the matching previous runtime and snapshot. Restore a complete snapshot to a new data folder, then select that folder while stopped; retain the failed data and original journal. Select a compatible runtime using the recorded `current.json` release pointer only as an explicit owner recovery step, and archive the active journal after recording that decision. Never combine a database with another snapshot's encryption key. External effects cannot be undone by restoring local files.
 
+When the manager’s cleanup attempt defers, **Show Logs** opens the updater folder containing `runtime-retention-diagnostics.json`. This owner-only file records the last deferral reason and the paths known to be retained at that point. A completed manager retry clears it. The live supervisor records its cleanup warnings in `manager.log`.
+
 ### Reconcile conflicting rollback records
 
 1. Quit Switchboard and confirm the local server and supervisor are stopped. Make an independent, private copy of the entire data and updater folders, including `current.json`, `last-success.json`, and `runtime-retention.json`. If `runtime-install.json` exists or `journal.json` describes unresolved recovery, resolve that installation or job first.

@@ -262,6 +262,12 @@ final class RuntimeSelection {
         }
     }
 
+    private struct RetentionDiagnostic: Encodable {
+        let reason: String
+        let retainedPaths: [String]
+        let recordedAt: Date
+    }
+
     static func finishRetention(settings: Settings, remove: ((URL) throws -> Void)? = nil) {
         let state = URL(fileURLWithPath: settings.statePath)
         let file = retentionFile(state)
@@ -272,22 +278,49 @@ final class RuntimeSelection {
             let ownership = RuntimeSelection()
             try ownership.acquire(state.appendingPathComponent("controller-lease.db"))
             defer { withExtendedLifetime(ownership) {} }
-            guard !fm.fileExists(atPath: state.appendingPathComponent("runtime-install.json").path),
-                  var retention = try read(Retention.self, at: file), retention.started,
-                  retention.sweepVersion == nil || [2, 3].contains(retention.sweepVersion ?? 0),
-                  retention.conflicts?.isEmpty ?? true,
+            let diagnostics = state.appendingPathComponent("runtime-retention-diagnostics.json")
+            var reason: String? = "Could not read the native cleanup intent."
+            var retained: [String] = []
+            defer {
+                if let reason {
+                    try? atomic(RetentionDiagnostic(reason: reason, retainedPaths: Array(Set(retained)).sorted(), recordedAt: Date()), to: diagnostics)
+                    log.notice("Runtime cleanup deferred: \(reason, privacy: .public)")
+                } else {
+                    try? fm.removeItem(at: diagnostics)
+                }
+            }
+            guard var retention = try read(Retention.self, at: file) else { return }
+            retained = [retention.release, retention.previous, retention.backup].compactMap { $0 }
+            retained += (retention.conflicts ?? []).flatMap { record in
+                [record.release, record.previous, record.backup].compactMap { $0 }
+            }
+            reason = "A native installation still needs recovery."
+            guard !fm.fileExists(atPath: state.appendingPathComponent("runtime-install.json").path) else { return }
+            reason = "The selected runtime has not confirmed startup."
+            guard retention.started else { return }
+            reason = "The cleanup intent uses an unsupported version."
+            guard retention.sweepVersion == nil || [2, 3].contains(retention.sweepVersion ?? 0) else { return }
+            reason = "Runtime or rollback records disagree."
+            guard retention.conflicts?.isEmpty ?? true,
                   let current = try read(RollbackRecord.self, at: state.appendingPathComponent("current.json")),
-                  current.release == retention.release,
-                  let previous = retention.previous, let backup = retention.backup, let snapshot = retention.snapshot,
+                  current.release == retention.release else { return }
+            reason = "The rollback runtime, snapshot, or data folder is unavailable."
+            guard let previous = retention.previous, let backup = retention.backup, let snapshot = retention.snapshot,
                   realDirectory(URL(fileURLWithPath: retention.release)),
                   realDirectory(URL(fileURLWithPath: previous)), realDirectory(URL(fileURLWithPath: backup)),
                   realDirectory(URL(fileURLWithPath: settings.dataPath)) else { return }
+            reason = "Could not acquire the data ownership lease."
             try ownership.acquire(URL(fileURLWithPath: settings.dataPath).appendingPathComponent(".server-lease.db"))
+            reason = "The API update journal requires recovery or records a newer success."
             let journal = state.appendingPathComponent("journal.json")
             let record = try read(CoreJob.self, at: journal)
+            if let record, !terminal.contains(record.phase) {
+                retained += [record.previous, record.target, record.backup].compactMap { $0 }
+            }
             guard record.map({ terminal.contains($0.phase) }) ?? true,
                   record?.phase != "succeeded" || record?.job?.id == retention.coreJob else { return }
 
+            reason = "Runtime or rollback records disagree."
             guard try current.previous.map({ try Settings.canonical($0) == Settings.canonical(previous) }) ?? true,
                   try current.backup.map({ try Settings.canonical($0) == Settings.canonical(backup) }) ?? true else { return }
             let backupURL = URL(fileURLWithPath: backup)
@@ -295,8 +328,10 @@ final class RuntimeSelection {
             let observed = try read(RollbackRecord.self, at: successFile)
             let replacement = RollbackRecord(release: retention.release, previous: previous, backup: backup,
                                              jobId: backupURL.lastPathComponent)
-            guard observed == retention.baseline || observed == replacement,
-                  realDirectory(state.appendingPathComponent("backups")),
+            if let observed { retained += [observed.release, observed.previous, observed.backup].compactMap { $0 } }
+            guard observed == retention.baseline || observed == replacement else { return }
+            reason = "The rollback snapshot failed verification."
+            guard realDirectory(state.appendingPathComponent("backups")),
                   backupURL.deletingLastPathComponent().resolvingSymlinksInPath().path
                     == state.appendingPathComponent("backups").resolvingSymlinksInPath().path,
                   realDirectory(ownershipFile(state, backupURL).deletingLastPathComponent()),
@@ -304,7 +339,9 @@ final class RuntimeSelection {
                   try read(SnapshotReceipt.self, at: ownershipFile(state, backupURL)) == snapshot,
                   try inode(backupURL) == snapshot.inode,
                   try DataSnapshot.retentionDigest(backupURL) == snapshot.digest else { return }
+            reason = "Could not verify protected recovery paths or updater root identities."
             let kept = try keptPaths(retention, state: state)
+            retained += kept
             // Version 2 only recorded roots that had planned children.
             var roots = retention.sweepRoots ?? [:]
             if retention.sweepVersion == 2 {
@@ -320,6 +357,7 @@ final class RuntimeSelection {
             guard !roots.isEmpty else { return }
             retention.sweepVersion = 3
             retention.sweepRoots = roots
+            reason = "Could not finish the updater sweep."
             let inventory = discover(state, pinned: pinned, roots: roots, kept: kept)
             let deferred = (retention.sweep ?? []).filter {
                 inventory.deferred.contains(String($0.path.prefix { $0 != "/" }))
@@ -356,11 +394,17 @@ final class RuntimeSelection {
                 }
             }
             if !unfinished.isEmpty || !inventory.deferred.isEmpty {
+                let directories = inventory.deferred.sorted()
+                reason = directories.isEmpty ? "Some updater entries could not be removed."
+                    : "Could not enumerate updater directories: " + directories.joined(separator: ", ")
+                retained += directories.map { state.appendingPathComponent($0).path }
+                retained += unfinished.map { state.appendingPathComponent($0.path).path }
                 retention.sweep = unfinished
                 try atomic(retention, to: file)
                 return
             }
             try fm.removeItem(at: file)
+            reason = nil
         } catch {
             log.error("Could not finish updater retention: \(error.localizedDescription, privacy: .private)")
         }

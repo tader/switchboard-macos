@@ -21,3 +21,10 @@ Release automation derives and compares the signing identity with the bundled pu
 The maintainer explicitly approved production signing setup. The dedicated key is retained in the macOS login Keychain, and its private seed is configured as the repository’s `SPARKLE_PRIVATE_KEY` Actions secret. Only `Assets/update-public-key.txt` is committed. The public key matches the Keychain identity and a signing/verification round trip succeeded. Temporary exports were removed; no private material was logged or committed.
 
 No real user app has been replaced, no live install was forced, and Developer ID/notarization verification for these new framework components must run in release CI. Older app versions require one manual update to acquire the updater.
+
+
+## Signed Sparkle lifecycle environment
+
+Run the published v0.6.1 → v0.6.2 upgrade in a resettable macOS VM or a dedicated disposable macOS account with an active WindowServer session. The account needs its own home, preferences, keychain, Sparkle cache and Launch Services registration. Use a writable copy of the signed v0.6.1 bundle and an isolated Switchboard runtime/data profile. The runner needs network access to the signed appcast and archive, permission to drive the Sparkle confirmation dialog, and a way to observe the relaunched process and measure the same profile before download, after apply and after relaunch. Never reuse a production bundle, login or updater directory for this check.
+
+The packaged smoke runner disables Sparkle. Command-line archive and appcast signature verification does not exercise Sparkle's download, apply, relaunch or cache cleanup.

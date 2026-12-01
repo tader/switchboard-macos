@@ -172,6 +172,10 @@ final class RuntimeSelectionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: success), priorSuccess)
         XCTAssertTrue(fm.fileExists(atPath: retention.path))
         XCTAssertTrue(fm.fileExists(atPath: oldBackup.path))
+        let diagnostics = state.appendingPathComponent("runtime-retention-diagnostics.json")
+        let detail = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: diagnostics)) as? [String: Any])
+        XCTAssertEqual(detail["reason"] as? String, "Could not verify protected recovery paths or updater root identities.")
+        XCTAssertTrue((detail["retainedPaths"] as? [String])?.contains(active.path) == true)
         try fm.removeItem(at: malformed)
         RuntimeSelection.finishRetention(settings: manager.settings) { target in
             // Leave a partially removed release that no longer has its marker.

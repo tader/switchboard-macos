@@ -26,6 +26,8 @@ final class DesktopUpdateTests: XCTestCase {
         }
         // Existing v0.17-style installation: retained data/policy, no preview binding.
         try fm.createDirectory(at: data, withIntermediateDirectories: true)
+        let fixtureBytes = 32 * 1024 * 1024
+        try Data(repeating: 65, count: fixtureBytes).write(to: data.appendingPathComponent("payload-fixture"))
         let seed = Process(); seed.executableURL = URL(fileURLWithPath: affectedRuntime ?? fixedRuntime).appendingPathComponent("bin/node")
         seed.currentDirectoryURL = URL(fileURLWithPath: affectedRuntime ?? fixedRuntime)
         seed.environment = ["PATH": "/usr/bin:/bin", "SWITCHBOARD_DATA_DIR": data.path]
@@ -187,13 +189,77 @@ final class DesktopUpdateTests: XCTestCase {
         XCTAssertGreaterThan(try Data(contentsOf: transfer).count, 0)
         XCTAssertTrue(try XCTUnwrap(manager.settings.runtimePath).hasPrefix(state.appendingPathComponent("releases").path + "/"))
         let success = state.appendingPathComponent("last-success.json")
-        let pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+        var pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(pair["previous"], previousRuntime)
+        func measure(_ cycle: Int, _ phase: String) throws -> (releaseBytes: Int, backupBytes: Int) {
+            func inventory(_ name: String, paths: [String?]) throws -> Int {
+                let folder = state.appendingPathComponent(name)
+                let entries = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                XCTAssertEqual(Set(entries.map(\.lastPathComponent)), Set(paths.compactMap { $0 }.map {
+                    URL(fileURLWithPath: $0).lastPathComponent
+                }))
+                let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+                var bytes = 0
+                let iterator = try XCTUnwrap(fm.enumerator(at: folder, includingPropertiesForKeys: Array(keys)))
+                for case let file as URL in iterator {
+                    let info = try file.resourceValues(forKeys: keys)
+                    if info.isSymbolicLink == true { iterator.skipDescendants() }
+                    else if info.isRegularFile == true { bytes += info.fileSize ?? 0 }
+                }
+                print("Settings upgrade \(cycle) \(phase) \(name): \(entries.count) entries, \(bytes) logical bytes")
+                XCTAssertGreaterThan(bytes, 0)
+                return bytes
+            }
+            return try (inventory("releases", paths: [pair["release"], pair["previous"]]),
+                        inventory("backups", paths: [pair["backup"]]))
+        }
+        _ = try measure(1, "shutdown")
+        var secondMeasurement: (releaseBytes: Int, backupBytes: Int)?
+        for cycle in 2...3 {
+            let previous = try XCTUnwrap(manager.settings.runtimePath)
+            manager.installRuntime(RuntimeRelease(tag: "v" + manifest.version, prerelease: false, available: true))
+            do {
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                if let active = manager.settings.runtimePath,
+                   fm.fileExists(atPath: active + "/updater/native-sweep.node") {
+                    let intent = state.appendingPathComponent("runtime-retention.json")
+                    let deadline = Date().addingTimeInterval(10)
+                    while fm.fileExists(atPath: intent.path) {
+                        if Date() > deadline { throw ManagerError.invalid("Live packaged cleanup did not finish.") }
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                    pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+                    _ = try measure(cycle, "ready")
+                    try await Task.sleep(for: .milliseconds(250))
+                    _ = try measure(cycle, "idle")
+                }
+                try await stopManager()
+                pair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
+                XCTAssertEqual(pair["previous"], previous)
+                XCTAssertNotEqual(pair["release"], previous)
+                let measured = try measure(cycle, "shutdown")
+                XCTAssertGreaterThanOrEqual(measured.backupBytes, fixtureBytes)
+                if let secondMeasurement {
+                    XCTAssertEqual(measured.releaseBytes, secondMeasurement.releaseBytes)
+                    XCTAssertLessThan(abs(measured.backupBytes - secondMeasurement.backupBytes), 1024 * 1024)
+                } else { secondMeasurement = measured }
+                manager.start()
+                try await waitForReady(manager)
+                try await checkPolicy(reason: "ready")
+                _ = try measure(cycle, "restart")
+                try await stopManager()
+            } catch {
+                try await stopManager()
+                throw error
+            }
+        }
         XCTAssertEqual(pair["release"], manager.settings.runtimePath)
         let snapshot = URL(fileURLWithPath: try XCTUnwrap(pair["backup"]))
         let restored = root.appendingPathComponent("restored-data")
         try DataSnapshot.copyVerified(from: snapshot, to: restored)
         XCTAssertEqual(try DataSnapshot.retentionDigest(restored), try DataSnapshot.retentionDigest(snapshot))
+        XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("payload-fixture")).count, fixtureBytes)
         var rollback = settings
         rollback.runtimePath = try XCTUnwrap(pair["previous"])
         rollback.dataPath = restored.path
@@ -206,7 +272,7 @@ final class DesktopUpdateTests: XCTestCase {
             try await waitForReady(rollbackManager)
             // The original session and saved policy prove the restored server can
             // open the database and use the complete snapshot.
-            try await checkPolicy(reason: affectedRuntime == nil ? "ready" : "restore-unsupported")
+            try await checkPolicy(reason: "ready")
         } catch {
             rollbackManager.stop()
             while rollbackManager.isRunning || rollbackManager.working { try await Task.sleep(for: .milliseconds(100)) }
