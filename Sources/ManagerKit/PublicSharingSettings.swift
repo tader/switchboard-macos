@@ -8,7 +8,6 @@ struct PublicSharingSettings: View {
     @State private var regeneratePrompt = false
     @State private var stableRotationPrompt = false
     @State private var rotationToken = ""
-    @FocusState private var rotationCancelFocused: Bool
     @FocusState private var rotationTriggerFocused: Bool
     @State private var account = ""
     @State private var zone = ""
@@ -38,13 +37,15 @@ struct PublicSharingSettings: View {
                 if let saved = session.reservation {
                     Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
                         .textSelection(.enabled)
-                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link") {
-                        rotationToken = ""
-                        rotationTriggerFocused = false
-                        stableRotationPrompt = true
-                    }
+                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link",
+                           action: showStableRotation)
                     .focusable()
                     .focused($rotationTriggerFocused)
+                    .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                        guard session.canRotateStable else { return .ignored }
+                        showStableRotation()
+                        return .handled
+                    }
                     .disabled(!session.canRotateStable)
                     .sheet(isPresented: $stableRotationPrompt, onDismiss: {
                         rotationToken = ""
@@ -58,10 +59,8 @@ struct PublicSharingSettings: View {
                             }
                             SecureField("Cloudflare API token", text: $rotationToken)
                             HStack {
-                                Button("Cancel", role: .cancel) { stableRotationPrompt = false }
-                                    .keyboardShortcut(.cancelAction)
-                                    .focusable()
-                                    .focused($rotationCancelFocused)
+                                StableRotationCancelButton { stableRotationPrompt = false }
+                                    .fixedSize()
                                 Spacer()
                                 Button(session.stableCleanupPending ? "Finish cleanup" : "Regenerate") {
                                     session.rotateStable(provider: CloudflareProvider(token: rotationToken))
@@ -73,7 +72,6 @@ struct PublicSharingSettings: View {
                         }
                         .padding(24)
                         .frame(width: 420)
-                        .defaultFocus($rotationCancelFocused, true, priority: .userInitiated)
                     }
                 } else {
                     stableSetup
@@ -136,6 +134,12 @@ struct PublicSharingSettings: View {
         }
     }
 
+    private func showStableRotation() {
+        rotationToken = ""
+        rotationTriggerFocused = false
+        stableRotationPrompt = true
+    }
+
     private var stableSetup: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Account ID", text: $account)
@@ -188,5 +192,55 @@ struct PublicSharingSettings: View {
     @MainActor static func copy(_ url: String, to pasteboard: NSPasteboard) -> Bool {
         pasteboard.clearContents()
         return pasteboard.setString(url, forType: .string)
+    }
+}
+
+
+/// AppKit establishes the sheet's first responder when its window becomes key.
+private struct StableRotationCancelButton: NSViewRepresentable {
+    let cancel: () -> Void
+
+    func makeNSView(context: Context) -> CancelButton {
+        let button = CancelButton(title: "Cancel", target: nil, action: nil)
+        button.bezelStyle = .rounded
+        button.keyEquivalent = "\u{1b}"
+        button.keyEquivalentModifierMask = []
+        button.target = button
+        button.action = #selector(CancelButton.dismiss)
+        return button
+    }
+
+    func updateNSView(_ button: CancelButton, context: Context) {
+        button.cancel = cancel
+    }
+
+    final class CancelButton: NSButton {
+        var cancel: (() -> Void)?
+        private var focused = false
+
+        override var acceptsFirstResponder: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            focused = false
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+            guard let window else { return }
+            window.initialFirstResponder = self
+            NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey),
+                                                   name: NSWindow.didBecomeKeyNotification, object: window)
+            if window.isKeyWindow { windowBecameKey() }
+        }
+
+        @objc private func windowBecameKey() {
+            // Let SwiftUI and AppKit finish installing the sheet's responder chain first.
+            Task { @MainActor [weak self] in
+                guard let self, !self.focused, let window = self.window, window.isKeyWindow,
+                      window.makeFirstResponder(self) else { return }
+                self.focused = true
+                NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+            }
+        }
+
+        @objc func dismiss() { cancel?() }
     }
 }

@@ -6,7 +6,8 @@ import XCTest
 
 final class StableRotationFocusTests: XCTestCase {
     @MainActor func testKeyboardFocusEntersOnCancelAndReturnsAfterEscape() async throws {
-        try XCTSkipUnless(AXIsProcessTrusted(), "The fixture requires macOS Accessibility access.")
+        try XCTSkipUnless(AXIsProcessTrusted(),
+                          "Session blocker: the fixture process lacks macOS Accessibility trust.")
         let app = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let storage = root.appendingPathComponent(".public-sharing")
@@ -56,27 +57,109 @@ final class StableRotationFocusTests: XCTestCase {
                 let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
                     characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode))
-                window.sendEvent(event)
+                app.postEvent(event, atStart: false)
             }
         }
-        try await Task.sleep(for: .milliseconds(200))
-        try XCTSkipUnless(window.isKeyWindow, "The fixture requires an active macOS desktop session.")
-        for _ in 0..<12 {
-            if await focusedLabel() == "Regenerate Stable Link" { break }
-            try press("\t", keyCode: 48, in: window)
-            try await Task.sleep(for: .milliseconds(30))
+        let activationDeadline = ContinuousClock.now + .seconds(5)
+        while (!app.isActive || !window.isKeyWindow), ContinuousClock.now < activationDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+            if app.isActive, !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
         }
-        let trigger = await focusedLabel()
-        XCTAssertEqual(trigger, "Regenerate Stable Link")
-        try press(" ", keyCode: 49, in: window)
-        try await Task.sleep(for: .milliseconds(400))
-        let sheet = try XCTUnwrap(window.attachedSheet)
-        let initial = await focusedLabel()
-        XCTAssertEqual(initial, "Cancel")
-        try press("\u{1b}", keyCode: 53, in: sheet)
-        try await Task.sleep(for: .milliseconds(400))
-        XCTAssertNil(window.attachedSheet)
-        let restored = await focusedLabel()
-        XCTAssertEqual(restored, "Regenerate Stable Link")
+        try XCTSkipUnless(app.isActive && window.isKeyWindow,
+                          "Session blocker: the fixture app did not activate and obtain a key window. Unlock the macOS session and rerun.")
+
+        let triggerName = "Regenerate Stable Link"
+        for pointer in [true, false] {
+            if pointer {
+                let located = await control(named: triggerName)
+                let trigger = try XCTUnwrap(located)
+                let screen = try XCTUnwrap(NSScreen.screens.first).frame
+                let location = window.convertPoint(fromScreen: NSPoint(
+                    x: trigger.frame.midX, y: screen.maxY - trigger.frame.midY))
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location,
+                        modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                    app.postEvent(event, atStart: false)
+                }
+            } else {
+                for _ in 0..<12 {
+                    if await focusedLabel() == triggerName { break }
+                    try press("\t", keyCode: 48, in: window)
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                let trigger = await focusedLabel()
+                XCTAssertEqual(trigger, triggerName)
+                try press(" ", keyCode: 49, in: window)
+            }
+            let sheetDeadline = ContinuousClock.now + .seconds(3)
+            while window.attachedSheet?.isKeyWindow != true, ContinuousClock.now < sheetDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let sheet = try XCTUnwrap(window.attachedSheet)
+            XCTAssertTrue(sheet.isKeyWindow)
+            try await Task.sleep(for: .milliseconds(350))
+            let initial = await focusedLabel()
+            XCTAssertEqual(initial, "Cancel")
+            let token = await control(named: "Cloudflare API token")
+            XCTAssertEqual(token?.subrole, kAXSecureTextFieldSubrole as String)
+            let regenerate = await control(named: "Regenerate")
+            XCTAssertEqual(regenerate?.enabled, false)
+            for _ in 0..<8 {
+                if await focusedLabel() == "Cloudflare API token" { break }
+                try press("\t", keyCode: 48, in: sheet)
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            let tokenFocus = await focusedLabel()
+            XCTAssertEqual(tokenFocus, "Cloudflare API token")
+            try press("x", keyCode: 7, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
+            let enabled = await control(named: "Regenerate")
+            XCTAssertEqual(enabled?.enabled, true)
+            try press("\u{1b}", keyCode: 53, in: sheet)
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertNil(window.attachedSheet)
+            let restored = await focusedLabel()
+            XCTAssertEqual(restored, triggerName)
+        }
+    }
+
+    private struct Control: Sendable {
+        let frame: CGRect
+        let subrole: String?
+        let enabled: Bool?
+    }
+
+    @MainActor private func control(named name: String) async -> Control? {
+        await Task.detached {
+            func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+                return value
+            }
+            let application = AXUIElementCreateApplication(getpid())
+            AXUIElementSetMessagingTimeout(application, 0.5)
+            var remaining = value(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            for _ in 0..<250 {
+                guard let element = remaining.popLast() else { return nil }
+                let role = value(element, kAXRoleAttribute) as? String
+                let names = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap { value(element, $0) as? String }
+                if names.contains(name), role == kAXButtonRole || role == kAXTextFieldRole {
+                    var point = CGPoint.zero
+                    var size = CGSize.zero
+                    if let position = value(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID() {
+                        AXValueGetValue(position as! AXValue, .cgPoint, &point)
+                    }
+                    if let bounds = value(element, kAXSizeAttribute), CFGetTypeID(bounds) == AXValueGetTypeID() {
+                        AXValueGetValue(bounds as! AXValue, .cgSize, &size)
+                    }
+                    return Control(frame: CGRect(origin: point, size: size),
+                                   subrole: value(element, kAXSubroleAttribute) as? String,
+                                   enabled: value(element, kAXEnabledAttribute) as? Bool)
+                }
+                remaining.append(contentsOf: value(element, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+            }
+            return nil
+        }.value
     }
 }
