@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.7.0...switchboard-macos-v0.8.0) (2026-12-01)
+
+
+### Features
+
+* add Cloudflare sharing on macOS (TDR-64) ([#25](https://github.com/tader/switchboard-macos/issues/25)) ([0bda8d2](https://github.com/tader/switchboard-macos/commit/0bda8d230f0a521572d8a39bb3e80a42bf684662))
+
 ## [0.7.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.6.2...switchboard-macos-v0.7.0) (2026-12-01)
 
 
