@@ -31,6 +31,7 @@ import LocalAuthentication
     @Published public var loginError: String?
     public private(set) lazy var settingsEditor = SettingsEditor(settings: settings)
     let publicSharingIPC = PublicSharingIPC()
+    lazy var sharingSession = SharingSession(manager: self)
     private var lastStatusAt: Date?
     public var statusDescription: String {
         switch phase {
@@ -472,6 +473,7 @@ import LocalAuthentication
                 guard let self, self.serverSession == session, self.input != nil else { return }
                 if data.isEmpty {
                     self.publicSharingIPC.invalidate()
+                    self.sharingSession.ownerLost()
                 } else {
                     self.receive(data)
                 }
@@ -481,6 +483,7 @@ import LocalAuthentication
             guard let self, self.serverSession == session else { return }
             self.poll?.invalidate(); self.poll = nil; self.input = nil
             self.publicSharingIPC.invalidate()
+            self.sharingSession.ownerLost()
             self.startupRuntime = nil
             self.working = true
             let original = self.settings
@@ -530,7 +533,11 @@ import LocalAuthentication
                 guard phase == "Running", let ready = m["ready"] as? Bool, let count = m["attention"] as? Int, count >= 0 else {
                     invalidateStatus(); onChange?(); continue
                 }
+                let previousInstance = publicSharingIPC.capability?.instance
                 publicSharingIPC.update(status: m)
+                if let previousInstance, let instance = publicSharingIPC.capability?.instance,
+                   instance != previousInstance { sharingSession.ownerLost() }
+                sharingSession.updateReadiness()
                 hasCurrentStatus = true; lastStatusAt = Date()
                 administratorReady = ready; if administratorReady { setupURL = nil }
                 paired = m["paired"] as? Bool == true; attention = count; eligible = m["eligible"] as? Bool == true
@@ -550,7 +557,7 @@ import LocalAuthentication
         try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
     }
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
-                                staged: PublicSharingReply, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+                                staged: PublicSharingReply, revokeOnFailure: Bool = true, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
         guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
               staged.generation == generation, let probe = staged.probeUrl,
               let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
@@ -566,8 +573,19 @@ import LocalAuthentication
         }
         do {
             try checkCurrent()
-            try await PublicSharingProof.verify(origin: origin, probe: probe, expected: expected,
-                                               expiresAt: Date(timeIntervalSince1970: expiresAt / 1000))
+            let proofExpiry = Date(timeIntervalSince1970: expiresAt / 1000)
+            let deadline = min(proofExpiry, Date().addingTimeInterval(45))
+            while true {
+                do {
+                    try await PublicSharingProof.verify(origin: origin, probe: probe, expected: expected, expiresAt: deadline)
+                    break
+                } catch {
+                    try checkCurrent()
+                    guard deadline.timeIntervalSinceNow > 2 else { throw error }
+                    if case PublicSharingProofError.invalidChallenge = error { throw error }
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
             try checkCurrent()
             let committed = try await sharingCommand("commit", parameters: ["generation": generation, "proof": expected])
             try checkCurrent()
@@ -581,7 +599,7 @@ import LocalAuthentication
             try checkCurrent()
             return urls
         } catch {
-            if publicSharingIPC.epoch == epoch && isCurrent() {
+            if revokeOnFailure && publicSharingIPC.epoch == epoch && isCurrent() {
                 let cleanup = Task {
                     try await sharingCommand("revoke", parameters: ["generation": generation])
                 }
@@ -601,7 +619,7 @@ import LocalAuthentication
         guard let input, let bytes = try? JSONSerialization.data(withJSONObject: value) else { return false }
         do { try input.write(contentsOf: bytes + Data([10])); return true } catch { invalidateStatus(); self.error = "The local manager disconnected."; onChange?(); return false }
     }
-    public func stop() { publicSharingIPC.invalidate(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
+    public func stop() { publicSharingIPC.invalidate(); sharingSession.ownerStopping(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
     /// Defer Sparkle's relaunch until owned processes and any install cleanup have finished.
     public func prepareForAppUpdate(_ completion: @escaping () -> Void) -> Bool {
         guard isRunning || isInstalling else { return false }

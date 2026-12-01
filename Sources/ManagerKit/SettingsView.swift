@@ -43,7 +43,11 @@ public struct SettingsView: View {
                             Button("Show Logs and Backups") { model.showLogs() }
                         }
                         if model.working { progress }
-                        if advanced { advancedSettings } else { generalSettings }
+                        switch editor.pane {
+                        case .advanced: advancedSettings
+                        case .general: generalSettings
+                        case .sharing: PublicSharingSettings(session: model.sharingSession)
+                        }
                     }.padding(24).frame(maxWidth: 660, alignment: .leading).frame(maxWidth: .infinity)
                 }
                 .onChange(of: editor.validationAttempt) { _, _ in

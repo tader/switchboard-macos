@@ -3,7 +3,7 @@ import Foundation
 
 /// A window-independent draft. Hiding Settings and background status refreshes preserve edits.
 @MainActor public final class SettingsEditor: ObservableObject {
-    public enum Pane: String, CaseIterable { case general = "General", advanced = "Advanced" }
+    public enum Pane: String, CaseIterable { case general = "General", advanced = "Advanced", sharing = "Public Sharing" }
     @Published public var pane = Pane.general
     @Published public var draft: Settings
     @Published public var portText: String
