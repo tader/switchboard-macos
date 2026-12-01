@@ -56,6 +56,7 @@ import LocalAuthentication
     }
     func invalidateStatus() {
         publicSharingIPC.invalidate()
+        sharingSession.capabilityLost()
         hasCurrentStatus = false; attention = 0; administratorReady = false; lastStatusAt = nil
     }
     func expireStatus(now: Date = Date()) {
@@ -557,7 +558,8 @@ import LocalAuthentication
         try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
     }
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
-                                staged: PublicSharingReply, revokeOnFailure: Bool = true, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+                                staged: PublicSharingReply, revokeOnFailure: Bool = true,
+                                willCommit: () -> Void = {}, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
         guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
               staged.generation == generation, let probe = staged.probeUrl,
               let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
@@ -587,6 +589,7 @@ import LocalAuthentication
                 }
             }
             try checkCurrent()
+            willCommit()
             let committed = try await sharingCommand("commit", parameters: ["generation": generation, "proof": expected])
             try checkCurrent()
             let base = origin.absoluteString

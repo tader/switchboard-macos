@@ -6,6 +6,8 @@ struct PublicSharingSettings: View {
     @State private var destination: PublicSharingMode?
     @State private var switchPrompt = false
     @State private var regeneratePrompt = false
+    @State private var stableRotationPrompt = false
+    @State private var rotationToken = ""
     @State private var account = ""
     @State private var zone = ""
     @State private var token = ""
@@ -26,6 +28,7 @@ struct PublicSharingSettings: View {
                 Text("Stable Link").tag(PublicSharingMode.stable)
             }
             .pickerStyle(.segmented)
+            .accessibilityIdentifier("public-sharing-mode")
             if mode == .instant {
                 Text("Start in seconds without a Cloudflare account. Every fresh tunnel gets a new URL, including after stopping or rebooting.")
             } else {
@@ -33,6 +36,35 @@ struct PublicSharingSettings: View {
                 if let saved = session.reservation {
                     Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
                         .textSelection(.enabled)
+                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link") {
+                        rotationToken = ""
+                        stableRotationPrompt = true
+                    }
+                    .disabled(!session.canRotateStable)
+                    .sheet(isPresented: $stableRotationPrompt) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link")
+                                .font(.headline)
+                            if !session.stableCleanupPending {
+                                Text("Switchboard reserves a replacement hostname and retires the old route. Update any bookmarks or clients that use the old hostname.")
+                            }
+                            SecureField("Cloudflare API token", text: $rotationToken)
+                            HStack {
+                                Button("Cancel", role: .cancel) { stableRotationPrompt = false }
+                                    .keyboardShortcut(.cancelAction)
+                                Spacer()
+                                Button(session.stableCleanupPending ? "Finish cleanup" : "Regenerate") {
+                                    session.rotateStable(token: rotationToken)
+                                    stableRotationPrompt = false
+                                }
+                                .keyboardShortcut(.defaultAction)
+                                .disabled(rotationToken.isEmpty)
+                            }
+                        }
+                        .padding(24)
+                        .frame(width: 420)
+                        .onDisappear { rotationToken = "" }
+                    }
                 } else {
                     stableSetup
                 }
@@ -42,8 +74,10 @@ struct PublicSharingSettings: View {
                 Text(session.status).accessibilityIdentifier("public-sharing-status")
                 Spacer()
                 Button("Start") { session.start() }
+                    .accessibilityIdentifier("public-sharing-start")
                     .disabled(!session.canStart)
                 Button("Stop") { Task { _ = await session.stop() } }
+                    .accessibilityIdentifier("public-sharing-stop")
                     .disabled(!session.canStop || session.status == "Stopping…")
             }
             if let failure = session.failure {
@@ -93,6 +127,7 @@ struct PublicSharingSettings: View {
             TextField("Account ID", text: $account)
             TextField("Zone ID", text: $zone)
             SecureField("Cloudflare API token", text: $token)
+                .accessibilityIdentifier("public-sharing-setup-token")
             Text("Use a token with Cloudflare Tunnel Edit for this account and DNS Edit for this zone.")
                 .font(.callout)
             if let setupFailure { Text(setupFailure).foregroundStyle(.secondary) }
