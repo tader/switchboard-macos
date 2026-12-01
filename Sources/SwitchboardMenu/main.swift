@@ -18,6 +18,12 @@ import ServiceManagement
     var smokeFailure = ""
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            guard await ApplicationInstallPrompt.continueLaunch() else { NSApp.terminate(nil); return }
+            startNormally()
+        }
+    }
+    func startNormally() {
         let main = NSMenu(), application = NSMenu(), edit = NSMenu(), windowMenu = NSMenu()
         let appItem = NSMenuItem(); appItem.submenu = application; main.addItem(appItem)
         let settingsItem = application.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
@@ -84,11 +90,11 @@ import ServiceManagement
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); model.log(window?.isVisible == true ? "window-visible" : "window-hidden")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.isRunning || model.isInstalling else { return .terminateNow }
+        guard let model, model.isRunning || model.isInstalling else { return .terminateNow }
         if !terminating { terminating = true; model.onStopped = { DispatchQueue.main.async { NSApp.terminate(nil) } }; model.stop() }
         return .terminateCancel
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showSettings(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if model != nil { showSettings() }; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 

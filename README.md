@@ -6,7 +6,9 @@ The app ZIPs published on [GitHub Releases](https://github.com/tader/switchboard
 
 ## Set up
 
-Download the archive for your Mac from this repository's releases, extract `Switchboard.app`, and place it in Applications. Open the app; the recommended folders and network settings are ready to use. Choose **Set Up Switchboard**. The app downloads and verifies a compatible stable core runtime, starts the server, and automatically opens its one-time administrator setup page in your default browser.
+Download the archive for your Mac from this repository's releases, extract `Switchboard.app`, and place it in Applications. If you open the extracted app elsewhere, a native prompt offers **Move to Applications**. The app preserves any existing `Switchboard.app` in Applications and offers to reveal it in Finder. If moving is unavailable or fails, follow the Finder instructions. **Cancel** continues from the current location for this launch; after a successful installation, choose **Open Switchboard** or open it from Applications later.
+
+Open the app; the recommended folders and network settings are ready to use. Choose **Set Up Switchboard**. The app downloads and verifies a compatible stable core runtime, starts the server, and automatically opens its one-time administrator setup page in your default browser.
 
 Choose your administrator username and password in the browser. The app detects completion and pairs the updater automatically. No password or token needs to be entered in the native app. Runtime availability depends on the core release finishing publication; if it is not ready, retry after that release's assets have appeared.
 
