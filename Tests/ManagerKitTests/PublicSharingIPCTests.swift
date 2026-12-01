@@ -74,7 +74,8 @@ final class PublicSharingIPCTests: XCTestCase {
                 return true
             }
         }
-        await XCTWaiter.fulfillment(of: [prepared], timeout: 1)
+        let waitResult = await XCTWaiter.fulfillment(of: [prepared], timeout: 1)
+        XCTAssertEqual(waitResult, .completed)
         let result = try await ipc.send(operation: "stop") { command in
             let payload = command["payload"] as? [String: Any]
             XCTAssertEqual(payload?["instance"] as? String, "fixture-instance")
