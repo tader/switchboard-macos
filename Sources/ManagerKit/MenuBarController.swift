@@ -62,6 +62,7 @@ import AppKit
         if manager.connectionSignInCount > 0 { item("Sign in to connections (\(manager.connectionSignInCount))", #selector(connections)) }
         item("Open Switchboard", #selector(openBrowser), enabled: manager.canOpenBrowser)
         item("Settings…", #selector(settings), key: ",")
+        item("Public Sharing…", #selector(publicSharing))
         menu.addItem(.separator())
         item(manager.isRunning ? "Stop" : "Start", #selector(toggle), enabled: !manager.working)
         item("Restart", #selector(restart), enabled: manager.isRunning && !manager.working)
@@ -74,6 +75,10 @@ import AppKit
     }
     @objc private func openBrowser() { manager.open() }
     @objc private func connections() { manager.openConnections() }
+    @objc private func publicSharing() {
+        manager.settingsEditor.pane = .sharing
+        showSettings()
+    }
     @objc private func settings() { showSettings() }
     @objc private func toggle() { if manager.isRunning { manager.stop() } else { manager.requestStart() } }
     @objc private func restart() { manager.restart() }

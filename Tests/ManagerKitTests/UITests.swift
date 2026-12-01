@@ -18,7 +18,7 @@ final class UITests: XCTestCase {
         manager.settings.dataPath = "/synthetic/data"; manager.settings.statePath = "/synthetic/updater"
         for (name,appearance) in [("light",NSAppearance.Name.aqua),("dark",NSAppearance.Name.darkAqua)] {
             for width in [460,560] {
-              for mode in ["setup", "advanced", "download", "error", "recovery", "recovery-unsupported", "updates", "updates-pinned", "updates-offline", "updates-current", "updates-checking", "updates-unavailable"] {
+              for mode in ["setup", "advanced", "sharing", "download", "error", "recovery", "recovery-unsupported", "updates", "updates-pinned", "updates-offline", "updates-current", "updates-checking", "updates-unavailable"] {
                 manager.settings.configured = mode.hasPrefix("updates")
                 manager.settings.pinnedRelease = mode == "updates-pinned" ? "v0.15.0" : nil
                 manager.checkingReleases = !mode.hasPrefix("updates") || mode == "updates-checking"
@@ -46,6 +46,7 @@ final class UITests: XCTestCase {
                 window.appearance = NSAppearance(named:appearance)
                 let settings = SettingsView(model: manager, initiallyAdvanced: false, appUpdater: mode == "updates-unavailable" ? AppUpdater(enabled: false) : AppUpdater(previewVersion: "0.3.0"), tokenStatus: { false }, initiallyExpandedToken: true)
                 let content = mode.hasPrefix("updates") ? AnyView(settings) : mode.hasPrefix("recovery") ? AnyView(AccountRecoveryView(model: manager)) : AnyView(SettingsView(model: manager, initiallyAdvanced: mode == "advanced", appUpdater: AppUpdater(previewVersion: "1.0.0"), tokenStatus: { false }))
+                if mode == "sharing" { manager.settingsEditor.pane = .sharing }
                 let host = NSHostingView(rootView: content.frame(width: CGFloat(width), height: 700).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme,name == "dark" ? .dark : .light)); host.appearance = window.appearance; window.contentView=host
                 window.contentView?.layoutSubtreeIfNeeded(); window.display()
                 try await Task.sleep(for: .milliseconds(100))

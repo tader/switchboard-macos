@@ -30,6 +30,8 @@ import LocalAuthentication
     @Published public var preferenceError: String?
     @Published public var loginError: String?
     public private(set) lazy var settingsEditor = SettingsEditor(settings: settings)
+    let publicSharingIPC = PublicSharingIPC()
+    lazy var sharingSession = SharingSession(manager: self)
     private var lastStatusAt: Date?
     public var statusDescription: String {
         switch phase {
@@ -53,6 +55,8 @@ import LocalAuthentication
         else { start() }
     }
     func invalidateStatus() {
+        publicSharingIPC.invalidate()
+        sharingSession.capabilityLost()
         hasCurrentStatus = false; attention = 0; administratorReady = false; lastStatusAt = nil
     }
     func expireStatus(now: Date = Date()) {
@@ -465,14 +469,22 @@ import LocalAuthentication
         outputBuffer = Data(); setupOpened = false; resetAccountSession()
         outgoing.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
+            if data.isEmpty { handle.readabilityHandler = nil }
             Task { @MainActor [weak self] in
-                guard let self, self.serverSession == session else { return }; self.receive(data)
+                guard let self, self.serverSession == session, self.input != nil else { return }
+                if data.isEmpty {
+                    self.publicSharingIPC.invalidate()
+                    self.sharingSession.ownerLost()
+                } else {
+                    self.receive(data)
+                }
             }
         }
         process.terminationHandler = { [weak self] _ in Task { @MainActor [weak self] in
             guard let self, self.serverSession == session else { return }
             self.poll?.invalidate(); self.poll = nil; self.input = nil
+            self.publicSharingIPC.invalidate()
+            self.sharingSession.ownerLost()
             self.startupRuntime = nil
             self.working = true
             let original = self.settings
@@ -516,11 +528,17 @@ import LocalAuthentication
                 accountCapabilities = m["accountCapabilities"] as? [String] ?? []
                 if wantsRecovery { loadRecoveryAccounts() }
                 if let url = m["setupUrl"] as? String, !setupOpened, let target = URL(string: url), target.scheme == "http", target.host == URL(string: settings.appURL)?.host, target.port == settings.port, target.path == "/invite", target.user == nil, target.password == nil, target.fragment?.isEmpty == false { setupOpened = true; setupURL = target; NSWorkspace.shared.open(target) }
+            case "sharing-result": publicSharingIPC.receive(m)
             case "account-result": receiveAccountResult(m)
             case "status":
                 guard phase == "Running", let ready = m["ready"] as? Bool, let count = m["attention"] as? Int, count >= 0 else {
                     invalidateStatus(); onChange?(); continue
                 }
+                let previousInstance = publicSharingIPC.capability?.instance
+                publicSharingIPC.update(status: m)
+                if let previousInstance, let instance = publicSharingIPC.capability?.instance,
+                   instance != previousInstance { sharingSession.ownerLost() }
+                sharingSession.updateReadiness()
                 hasCurrentStatus = true; lastStatusAt = Date()
                 administratorReady = ready; if administratorReady { setupURL = nil }
                 paired = m["paired"] as? Bool == true; attention = count; eligible = m["eligible"] as? Bool == true
@@ -535,6 +553,71 @@ import LocalAuthentication
             onChange?()
         }
     }
+    func sharingCommand(_ operation: String, mode: PublicSharingMode? = nil,
+                        parameters: [String: String] = [:]) async throws -> PublicSharingReply {
+        try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
+    }
+    var sharingProof: (URL, String, String, Date) async throws -> Void = {
+        try await PublicSharingProof.verify(origin: $0, probe: $1, expected: $2, expiresAt: $3)
+    }
+    var sharingDiscovery: (URL) async throws -> Void = PublicSharingProof.verifyDiscovery
+
+    func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
+                                staged: PublicSharingReply, revokeOnFailure: Bool = true,
+                                willCommit: () throws -> Void = {}, didCommit: () throws -> Void = {}, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+        guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
+              staged.generation == generation, let probe = staged.probeUrl,
+              let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
+              let capability = publicSharingIPC.capability, capability.modes.contains(mode) else {
+            throw PublicSharingProofError.invalidChallenge
+        }
+        let epoch = publicSharingIPC.epoch
+        func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard publicSharingIPC.epoch == epoch, isCurrent() else {
+                throw PublicSharingIPCError.interrupted
+            }
+        }
+        do {
+            try checkCurrent()
+            let proofExpiry = Date(timeIntervalSince1970: expiresAt / 1000)
+            let deadline = min(proofExpiry, Date().addingTimeInterval(45))
+            while true {
+                do {
+                    try await sharingProof(origin, probe, expected, deadline)
+                    break
+                } catch {
+                    try checkCurrent()
+                    guard deadline.timeIntervalSinceNow > 2 else { throw error }
+                    if case PublicSharingProofError.invalidChallenge = error { throw error }
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+            try checkCurrent()
+            try willCommit()
+            let committed = try await sharingCommand("commit", parameters: ["generation": generation, "proof": expected])
+            try checkCurrent()
+            let base = origin.absoluteString
+            guard committed.state == "online", committed.mode == mode.rawValue,
+                  committed.generation == generation, let urls = committed.urls,
+                  urls.web == base + "/", urls.api == base + "/api", urls.mcp == base + "/mcp" else {
+                throw PublicSharingProofError.discoveryMismatch
+            }
+            try didCommit()
+            try await sharingDiscovery(origin)
+            try checkCurrent()
+            return urls
+        } catch {
+            if revokeOnFailure && publicSharingIPC.epoch == epoch && isCurrent() {
+                let cleanup = Task {
+                    try await sharingCommand("revoke", parameters: ["generation": generation])
+                }
+                _ = await cleanup.result
+            }
+            throw error
+        }
+    }
+
     private func send(_ value: [String: Any]) {
         // Account recovery can only be written by recoverPassword after fresh OS authentication.
         guard value["action"] as? String != "account-recovery" else { return }
@@ -545,7 +628,7 @@ import LocalAuthentication
         guard let input, let bytes = try? JSONSerialization.data(withJSONObject: value) else { return false }
         do { try input.write(contentsOf: bytes + Data([10])); return true } catch { invalidateStatus(); self.error = "The local manager disconnected."; onChange?(); return false }
     }
-    public func stop() { resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
+    public func stop() { publicSharingIPC.invalidate(); sharingSession.ownerStopping(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
     /// Defer Sparkle's relaunch until owned processes and any install cleanup have finished.
     public func prepareForAppUpdate(_ completion: @escaping () -> Void) -> Bool {
         guard isRunning || isInstalling else { return false }
