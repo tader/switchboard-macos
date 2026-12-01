@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.6.2...switchboard-macos-v0.7.0) (2026-12-01)
+
+
+### Features
+
+* help install Switchboard in Applications (TDR-59) ([#24](https://github.com/tader/switchboard-macos/issues/24)) ([8488a9a](https://github.com/tader/switchboard-macos/commit/8488a9a17e07e54d8b589c43c4c74b807d707cde))
+
 ## [0.6.2](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.6.1...switchboard-macos-v0.6.2) (2026-11-30)
 
 
