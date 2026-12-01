@@ -8,6 +8,8 @@ struct PublicSharingSettings: View {
     @State private var regeneratePrompt = false
     @State private var stableRotationPrompt = false
     @State private var rotationToken = ""
+    @FocusState private var rotationCancelFocused: Bool
+    @FocusState private var rotationTriggerFocused: Bool
     @State private var account = ""
     @State private var zone = ""
     @State private var token = ""
@@ -38,10 +40,16 @@ struct PublicSharingSettings: View {
                         .textSelection(.enabled)
                     Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link") {
                         rotationToken = ""
+                        rotationTriggerFocused = false
                         stableRotationPrompt = true
                     }
+                    .focusable()
+                    .focused($rotationTriggerFocused)
                     .disabled(!session.canRotateStable)
-                    .sheet(isPresented: $stableRotationPrompt) {
+                    .sheet(isPresented: $stableRotationPrompt, onDismiss: {
+                        rotationToken = ""
+                        rotationTriggerFocused = session.canRotateStable
+                    }) {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link")
                                 .font(.headline)
@@ -52,6 +60,8 @@ struct PublicSharingSettings: View {
                             HStack {
                                 Button("Cancel", role: .cancel) { stableRotationPrompt = false }
                                     .keyboardShortcut(.cancelAction)
+                                    .focusable()
+                                    .focused($rotationCancelFocused)
                                 Spacer()
                                 Button(session.stableCleanupPending ? "Finish cleanup" : "Regenerate") {
                                     session.rotateStable(provider: CloudflareProvider(token: rotationToken))
@@ -63,7 +73,7 @@ struct PublicSharingSettings: View {
                         }
                         .padding(24)
                         .frame(width: 420)
-                        .onDisappear { rotationToken = "" }
+                        .defaultFocus($rotationCancelFocused, true, priority: .userInitiated)
                     }
                 } else {
                     stableSetup
