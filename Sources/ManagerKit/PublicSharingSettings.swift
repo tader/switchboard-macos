@@ -54,7 +54,7 @@ struct PublicSharingSettings: View {
                                     .keyboardShortcut(.cancelAction)
                                 Spacer()
                                 Button(session.stableCleanupPending ? "Finish cleanup" : "Regenerate") {
-                                    session.rotateStable(token: rotationToken)
+                                    session.rotateStable(provider: CloudflareProvider(token: rotationToken))
                                     stableRotationPrompt = false
                                 }
                                 .keyboardShortcut(.defaultAction)
@@ -162,13 +162,17 @@ struct PublicSharingSettings: View {
         LabeledContent(label) {
             Text(url).textSelection(.enabled)
             Button("Copy") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(url, forType: .string)
+                guard Self.copy(url, to: .general) else { return }
                 copied = label
                 NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                     userInfo: [.announcement: "Copied \(label)", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
             }
             .accessibilityLabel("Copy \(label)")
         }
+    }
+
+    @MainActor static func copy(_ url: String, to pasteboard: NSPasteboard) -> Bool {
+        pasteboard.clearContents()
+        return pasteboard.setString(url, forType: .string)
     }
 }

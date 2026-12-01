@@ -98,7 +98,7 @@ import Foundation
         start()
     }
 
-    func rotateStable(token: String) {
+    func rotateStable(provider: CloudflareProvider) {
         guard canRotateStable, let reservation, let manager, let directory else { return }
         let current = attempt
         let liveChild = child
@@ -120,7 +120,6 @@ import Foundation
                     }
                 }
             }
-            let provider = CloudflareProvider(token: token)
             var candidateGeneration: String?
             do {
                 let zone = try await provider.verify(account: reservation.account, zone: reservation.zone)
@@ -135,12 +134,12 @@ import Foundation
                 try journal.save(in: directory)
                 rotationPending = true
                 let ca = directory.appendingPathComponent("origin-ca.pem")
-                let identity = try SharingIdentity.loadOrCreate(dataPath: manager.settings.dataPath, scratch: directory)
                 try await provider.setRoutes([reservation, replacement], ca: ca)
                 journal.replacement = try await provider.addDNS(replacement)
                 try journal.save(in: directory)
                 try Task.checkCancellation()
                 if let liveChild {
+                    let identity = try SharingIdentity.loadOrCreate(dataPath: manager.settings.dataPath, scratch: directory)
                     let prepared = try await manager.sharingCommand("prepare", mode: .stable,
                         parameters: ["cert": identity.certificate, "key": identity.privateKey])
                     candidateGeneration = prepared.generation
@@ -249,17 +248,17 @@ import Foundation
                 if selected == .stable {
                     if let zone, let provider {
                         status = "Reserving a Cloudflare hostname…"
-                        let (saved, connector) = try await provider.reserve(zone: zone, ingress: ingress, ca: ca)
-                        do {
-                            try Task.checkCancellation()
-                            try GitHubToken.save(connector, service: credentialService)
-                            try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
-                            reservation = saved
-                        } catch {
-                            let cleanup = Task { try await provider.removeReservation(saved) }
-                            _ = await cleanup.result
-                            throw error
+                        let provision = try StableProvision.load(from: directory) ?? StableProvision(zone: zone, ingress: ingress)
+                        guard provision.matches(zone: zone, ingress: ingress) else {
+                            throw ManagerError.invalid("Resume Stable Link setup with the original account, zone and local endpoint.")
                         }
+                        try provision.save(in: directory)
+                        let (saved, connector) = try await provider.reserve(provision, ca: ca)
+                        try Task.checkCancellation()
+                        try GitHubToken.save(connector, service: credentialService)
+                        try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
+                        reservation = saved
+                        try? StableProvision.finish(in: directory)
                     }
                     guard let reservation, reservation.ingress == target,
                           let connector = try GitHubToken.read(service: credentialService) else {
