@@ -163,6 +163,10 @@ final class SettingsFlowTests: XCTestCase {
             timestamp: 0, windowNumber: 0, context: nil, characters: ",", charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43))
         XCTAssertTrue(menu.performKeyEquivalent(with: comma))
         XCTAssertEqual(settingsOpened, 2)
+        let sharing = try XCTUnwrap(menu.items.first(where: { $0.title == "Public Sharing…" }))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(sharing.action), to: sharing.target, from: sharing))
+        XCTAssertEqual(manager.settingsEditor.pane, .sharing)
+        XCTAssertEqual(settingsOpened, 3)
         item.menu = menu // Exercise a menu already open while the current status changes.
         try receive(["event": "status", "ready": true, "attention": 12])
         XCTAssertEqual(menu.items.first?.title, "Sign in to connections (12)")

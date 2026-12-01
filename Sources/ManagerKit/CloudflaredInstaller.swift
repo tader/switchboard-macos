@@ -26,6 +26,10 @@ enum CloudflaredInstaller {
         executableSHA256: "870dc2094f98befdd993c455234562be4eee51f8fca6e2e356df4579fa7e6766")
     #endif
 
+    static func hasInstalledHelper(in directory: URL) -> Bool {
+        FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent("cloudflared-\(version)-\(pin.architecture)").path)
+    }
+
     static func install(in directory: URL, fixtureArchive: URL? = nil) async throws -> URL {
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

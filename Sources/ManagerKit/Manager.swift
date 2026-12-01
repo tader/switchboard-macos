@@ -557,9 +557,14 @@ import LocalAuthentication
                         parameters: [String: String] = [:]) async throws -> PublicSharingReply {
         try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
     }
+    var sharingProof: (URL, String, String, Date) async throws -> Void = {
+        try await PublicSharingProof.verify(origin: $0, probe: $1, expected: $2, expiresAt: $3)
+    }
+    var sharingDiscovery: (URL) async throws -> Void = PublicSharingProof.verifyDiscovery
+
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
                                 staged: PublicSharingReply, revokeOnFailure: Bool = true,
-                                willCommit: () -> Void = {}, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+                                willCommit: () throws -> Void = {}, didCommit: () throws -> Void = {}, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
         guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
               staged.generation == generation, let probe = staged.probeUrl,
               let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
@@ -579,7 +584,7 @@ import LocalAuthentication
             let deadline = min(proofExpiry, Date().addingTimeInterval(45))
             while true {
                 do {
-                    try await PublicSharingProof.verify(origin: origin, probe: probe, expected: expected, expiresAt: deadline)
+                    try await sharingProof(origin, probe, expected, deadline)
                     break
                 } catch {
                     try checkCurrent()
@@ -589,7 +594,7 @@ import LocalAuthentication
                 }
             }
             try checkCurrent()
-            willCommit()
+            try willCommit()
             let committed = try await sharingCommand("commit", parameters: ["generation": generation, "proof": expected])
             try checkCurrent()
             let base = origin.absoluteString
@@ -598,7 +603,8 @@ import LocalAuthentication
                   urls.web == base + "/", urls.api == base + "/api", urls.mcp == base + "/mcp" else {
                 throw PublicSharingProofError.discoveryMismatch
             }
-            try await PublicSharingProof.verifyDiscovery(origin: origin)
+            try didCommit()
+            try await sharingDiscovery(origin)
             try checkCurrent()
             return urls
         } catch {

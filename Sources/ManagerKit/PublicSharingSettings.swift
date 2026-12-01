@@ -70,6 +70,10 @@ struct PublicSharingSettings: View {
                 }
             }
 
+            if session.needsHelper {
+                Text("Switchboard will download and verify the Cloudflare helper before starting public sharing.")
+                    .font(.callout)
+            }
             HStack {
                 Text(session.status).accessibilityIdentifier("public-sharing-status")
                 Spacer()
@@ -146,7 +150,7 @@ struct PublicSharingSettings: View {
             .confirmationDialog("Create a Stable Link?", isPresented: Binding(
                 get: { plan != nil }, set: { if !$0 { plan = nil } }
             ), presenting: plan) { plan in
-                Button("Confirm domain and start") {
+                Button("Confirm domain") {
                     session.provision(plan, provider: CloudflareProvider(token: token))
                     token = ""
                     self.plan = nil

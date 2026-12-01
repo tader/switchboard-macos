@@ -9,12 +9,17 @@ import Foundation
     @Published private(set) var busy = false
     @Published private(set) var failure: String?
     @Published private(set) var reservation: CloudflareProvider.Reservation?
+    var loadIdentity = SharingIdentity.loadOrCreate
+    var saveConnector: (String, String) throws -> Void = { try GitHubToken.save($0, service: $1) }
+    var readConnector: (String) throws -> String? = { try GitHubToken.read(service: $0) }
+    var installHelper: @Sendable (URL) async throws -> URL = { try await CloudflaredInstaller.install(in: $0) }
     private weak var manager: Manager?
     private var child: CloudflaredConnector?
     private var operation: Task<Void, Never>?
     private var health: Task<Void, Never>?
     private var attempt = UUID()
     private var unconfirmedRetirement = false
+    private var ownerRetiring = false
     private var automaticAttempted = false
     private var rotationPending = false
     private var activeGeneration: String?
@@ -23,14 +28,20 @@ import Foundation
 
     var canStart: Bool {
         manager?.publicSharingIPC.capability?.modes.contains(mode) == true &&
-            !busy && child == nil && !unconfirmedRetirement &&
+            !ownerRetiring && !busy && child == nil && !unconfirmedRetirement &&
             (mode == .instant || (reservation != nil && !rotationPending))
+    }
+
+    var needsHelper: Bool {
+        guard let manager else { return true }
+        let root = URL(fileURLWithPath: manager.settings.statePath).appendingPathComponent("cloudflared")
+        return !CloudflaredInstaller.hasInstalledHelper(in: root)
     }
 
     var stableCleanupPending: Bool { rotationPending }
 
     var canRotateStable: Bool {
-        mode == .stable && reservation != nil && !busy && !unconfirmedRetirement &&
+        !ownerRetiring && mode == .stable && reservation != nil && !busy && !unconfirmedRetirement &&
             manager?.publicSharingIPC.capability?.modes.contains(.stable) == true &&
             (child == nil || urls != nil || rotationPending)
     }
@@ -64,7 +75,7 @@ import Foundation
         guard let manager else { return }
         objectWillChange.send()
         if manager.publicSharingIPC.capability == nil { urls = nil }
-        guard !automaticAttempted, manager.publicSharingIPC.capability != nil else { return }
+        guard !ownerRetiring, !automaticAttempted, manager.publicSharingIPC.capability != nil else { return }
         automaticAttempted = true
         if let stored = UserDefaults.standard.string(forKey: preferencesKey + ":mode"),
            let value = PublicSharingMode(rawValue: stored) { mode = value }
@@ -87,7 +98,7 @@ import Foundation
     }
 
     func select(_ destination: PublicSharingMode) async {
-        guard destination != mode else { return }
+        guard !ownerRetiring, destination != mode else { return }
         if canStop, !(await stop()) { return }
         mode = destination
         UserDefaults.standard.set(mode.rawValue, forKey: preferencesKey + ":mode")
@@ -123,7 +134,8 @@ import Foundation
             var candidateGeneration: String?
             do {
                 let zone = try await provider.verify(account: reservation.account, zone: reservation.zone)
-                if let pending = try StableRotation.load(from: directory) {
+                if var pending = try StableRotation.load(from: directory) {
+                    try await reconcileRotation(&pending, in: directory, manager: manager)
                     try await pending.finish(in: directory, provider: provider)
                     self.reservation = pending.retained
                     rotationPending = false
@@ -151,7 +163,18 @@ import Foundation
                         parameters: ["generation": generation, "origin": replacement.origin])
                     let origin = try PublicSharingProof.origin(replacement.origin, mode: .stable)
                     let verified = try await manager.verifySharingCandidate(
-                        origin: origin, mode: .stable, generation: generation, staged: staged, willCommit: { self.urls = nil }
+                        origin: origin, mode: .stable, generation: generation, staged: staged,
+                        revokeOnFailure: false, willCommit: {
+                            guard let instance = manager.publicSharingIPC.capability?.instance,
+                                  let previousGeneration else { throw PublicSharingIPCError.interrupted }
+                            journal.intent = .init(instance: instance, previous: previousGeneration, candidate: generation)
+                            try journal.save(in: directory)
+                            self.urls = nil
+                        }, didCommit: {
+                            journal.committed = true
+                            journal.intent = nil
+                            try journal.save(in: directory)
+                        }
                     ) { self.attempt == current && self.child === liveChild && liveChild.isRunning }
                     journal.committed = true
                     try journal.save(in: directory)
@@ -166,20 +189,19 @@ import Foundation
                 rotationPending = false
             } catch {
                 guard attempt == current else { return }
-                if let candidateGeneration, activeGeneration != candidateGeneration {
-                    _ = try? await manager.sharingCommand("revoke", parameters: ["generation": candidateGeneration])
-                    let snapshot = try? await manager.sharingCommand("status")
-                    if snapshot?.state == "online", snapshot?.generation == previousGeneration,
-                       manager.publicSharingIPC.capability != nil {
-                        urls = previousURLs
-                    } else {
-                        urls = nil
-                        activeGeneration = nil
-                        status = "Stable Link needs recovery"
-                    }
-                }
-                if rotationPending, let pending = try? StableRotation.load(from: directory), !pending.committed {
+                if rotationPending, var pending = try? StableRotation.load(from: directory) {
                     do {
+                        try await reconcileRotation(&pending, in: directory, manager: manager)
+                        if let candidateGeneration, activeGeneration != candidateGeneration {
+                            _ = try? await manager.sharingCommand("revoke", parameters: ["generation": candidateGeneration])
+                            if pending.committed {
+                                urls = nil
+                                activeGeneration = nil
+                                status = "Stable Link needs recovery"
+                            } else if manager.publicSharingIPC.capability != nil {
+                                urls = previousURLs
+                            }
+                        }
                         try await pending.finish(in: directory, provider: provider)
                         self.reservation = pending.retained
                         rotationPending = false
@@ -194,13 +216,22 @@ import Foundation
         }
     }
 
+    private func reconcileRotation(_ pending: inout StableRotation, in directory: URL, manager: Manager) async throws {
+        guard let intent = pending.intent else { return }
+        guard let instance = manager.publicSharingIPC.capability?.instance else { throw PublicSharingIPCError.unavailable }
+        let snapshot = instance == intent.instance ? try await manager.sharingCommand("status") : nil
+        guard manager.publicSharingIPC.capability?.instance == instance,
+              pending.reconcile(instance: instance, snapshot: snapshot) else { throw PublicSharingIPCError.interrupted }
+        try pending.save(in: directory)
+    }
+
     func start() {
         guard canStart else { return }
         begin(zone: nil, provider: nil)
     }
 
     func provision(_ zone: CloudflareProvider.Zone, provider: CloudflareProvider) {
-        guard mode == .stable, reservation == nil, !canStop,
+        guard !ownerRetiring, mode == .stable, reservation == nil, !canStop,
               manager?.publicSharingIPC.capability?.modes.contains(.stable) == true else { return }
         begin(zone: zone, provider: provider)
     }
@@ -226,12 +257,19 @@ import Foundation
                                                         attributes: [.posixPermissions: 0o700])
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                         attributes: [.posixPermissions: 0o700])
-                let helperTask = Task.detached { try await CloudflaredInstaller.install(in: helperRoot) }
-                let helper = try await withTaskCancellationHandler {
-                    try await helperTask.value
-                } onCancel: { helperTask.cancel() }
+                let helper: URL?
+                if zone == nil {
+                    status = needsHelper ? "Downloading Cloudflare helper…" : "Verifying Cloudflare helper…"
+                    let install = installHelper
+                    let helperTask = Task.detached { try await install(helperRoot) }
+                    helper = try await withTaskCancellationHandler {
+                        try await helperTask.value
+                    } onCancel: { helperTask.cancel() }
+                } else {
+                    helper = nil
+                }
                 try Task.checkCancellation()
-                let identity = try SharingIdentity.loadOrCreate(dataPath: manager.settings.dataPath, scratch: run)
+                let identity = try loadIdentity(manager.settings.dataPath, run)
                 let ca = directory.appendingPathComponent("origin-ca.pem")
                 try identity.certificate.write(to: ca, atomically: true, encoding: .utf8)
                 let prepared = try await manager.sharingCommand("prepare", mode: selected,
@@ -255,25 +293,27 @@ import Foundation
                         try provision.save(in: directory)
                         let (saved, connector) = try await provider.reserve(provision, ca: ca)
                         try Task.checkCancellation()
-                        try GitHubToken.save(connector, service: credentialService)
+                        try saveConnector(connector, credentialService)
                         try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
                         reservation = saved
                         try? StableProvision.finish(in: directory)
+                        let off = try await manager.sharingCommand("stop")
+                        guard off.state == "off" else { throw PublicSharingIPCError.rejected }
+                        status = "Ready to start"
+                        return
                     }
                     guard let reservation, reservation.ingress == target,
-                          let connector = try GitHubToken.read(service: credentialService) else {
+                          let connector = try readConnector(credentialService) else {
                         throw ManagerError.invalid("Stable Link needs its saved endpoint and connector credential. Check local recovery.")
                     }
                     token = connector
                     stableOrigin = try PublicSharingProof.origin(reservation.origin, mode: .stable)
                 }
                 try Task.checkCancellation()
+                guard let helper else { throw PublicSharingIPCError.interrupted }
+                status = "Starting link…"
                 let owned = try CloudflaredConnector(helper: helper, directory: run, ingress: ingress, ca: ca, token: token)
-                child = owned
-                owned.onExit = { [weak self, weak owned] in
-                    guard let self, let owned, self.child === owned, self.attempt == current else { return }
-                    Task { _ = await self.stop(); self.failure = "The Cloudflare helper exited." }
-                }
+                attach(owned)
                 status = "Checking public access…"
                 var origin = stableOrigin
                 for _ in 0..<150 {
@@ -369,7 +409,7 @@ import Foundation
     }
 
     @discardableResult func stop() async -> Bool {
-        guard let manager else { return false }
+        guard !ownerRetiring, let manager else { return false }
         let stopped = UUID()
         attempt = stopped
         let pending = operation
@@ -399,6 +439,15 @@ import Foundation
         return !unconfirmedRetirement
     }
 
+    func attach(_ owned: CloudflaredConnector) {
+        let current = attempt
+        child = owned
+        owned.onExit = { [weak self, weak owned] in
+            guard let self, let owned, self.child === owned, self.attempt == current else { return }
+            Task { _ = await self.stop(); self.failure = "The Cloudflare helper exited." }
+        }
+    }
+
     func ownerStopping() {
         attempt = UUID()
         operation?.cancel()
@@ -408,17 +457,37 @@ import Foundation
     }
 
     func ownerLost() {
+        guard !ownerRetiring else { return }
         attempt = UUID()
-        operation?.cancel()
+        let pending = operation
+        pending?.cancel()
         operation = nil
         health?.cancel()
         health = nil
-        child?.close()
-        child = nil
         urls = nil
         activeGeneration = nil
-        busy = false
         unconfirmedRetirement = false
-        status = "Off"
+        guard child != nil || pending != nil else {
+            busy = false
+            status = "Off"
+            return
+        }
+        ownerRetiring = true
+        busy = true
+        status = "Stopping…"
+        let retiring = child
+        retiring?.close()
+        Task { [weak self] in
+            _ = await pending?.value
+            while retiring?.isRunning == true {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let self else { return }
+            self.child = nil
+            self.ownerRetiring = false
+            self.busy = false
+            self.status = "Off"
+            self.updateReadiness()
+        }
     }
 }
