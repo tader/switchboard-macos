@@ -213,7 +213,40 @@ final class DesktopUpdateTests: XCTestCase {
             return try (inventory("releases", paths: [pair["release"], pair["previous"]]),
                         inventory("backups", paths: [pair["backup"]]))
         }
+        func bootRollback(_ pair: [String: String], label: String, expectedPolicy: String) async throws {
+            XCTAssertEqual(pair["release"], manager.settings.runtimePath)
+            let snapshot = URL(fileURLWithPath: try XCTUnwrap(pair["backup"]))
+            let restored = root.appendingPathComponent("restored-data-" + label)
+            try DataSnapshot.copyVerified(from: snapshot, to: restored)
+            XCTAssertEqual(try DataSnapshot.retentionDigest(restored), try DataSnapshot.retentionDigest(snapshot))
+            XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("payload-fixture")).count, fixtureBytes)
+            var rollback = settings
+            rollback.runtimePath = try XCTUnwrap(pair["previous"])
+            rollback.dataPath = restored.path
+            rollback.statePath = root.appendingPathComponent("restored-state-" + label).path
+            let rollbackFile = root.appendingPathComponent("restored-settings-" + label + ".json")
+            try rollback.save(rollbackFile)
+            let rollbackManager = Manager(settingsURL: rollbackFile)
+            rollbackManager.start()
+            do {
+                try await waitForReady(rollbackManager)
+                // The original session and saved policy prove the restored server can
+                // open the database and use the complete snapshot.
+                try await checkPolicy(reason: expectedPolicy)
+            } catch {
+                rollbackManager.stop()
+                while rollbackManager.isRunning || rollbackManager.working { try await Task.sleep(for: .milliseconds(100)) }
+                throw error
+            }
+            rollbackManager.stop()
+            let rollbackStopDeadline = Date().addingTimeInterval(15)
+            while rollbackManager.isRunning || rollbackManager.working {
+                if Date() > rollbackStopDeadline { return XCTFail("Restored server did not stop") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
         _ = try measure(1, "shutdown")
+        try await bootRollback(pair, label: "first", expectedPolicy: affectedRuntime == nil ? "ready" : "restore-unsupported")
         var secondMeasurement: (releaseBytes: Int, backupBytes: Int)?
         for cycle in 2...3 {
             let previous = try XCTUnwrap(manager.settings.runtimePath)
@@ -254,35 +287,6 @@ final class DesktopUpdateTests: XCTestCase {
                 throw error
             }
         }
-        XCTAssertEqual(pair["release"], manager.settings.runtimePath)
-        let snapshot = URL(fileURLWithPath: try XCTUnwrap(pair["backup"]))
-        let restored = root.appendingPathComponent("restored-data")
-        try DataSnapshot.copyVerified(from: snapshot, to: restored)
-        XCTAssertEqual(try DataSnapshot.retentionDigest(restored), try DataSnapshot.retentionDigest(snapshot))
-        XCTAssertEqual(try Data(contentsOf: restored.appendingPathComponent("payload-fixture")).count, fixtureBytes)
-        var rollback = settings
-        rollback.runtimePath = try XCTUnwrap(pair["previous"])
-        rollback.dataPath = restored.path
-        rollback.statePath = root.appendingPathComponent("restored-state").path
-        let rollbackFile = root.appendingPathComponent("restored-settings.json")
-        try rollback.save(rollbackFile)
-        let rollbackManager = Manager(settingsURL: rollbackFile)
-        rollbackManager.start()
-        do {
-            try await waitForReady(rollbackManager)
-            // The original session and saved policy prove the restored server can
-            // open the database and use the complete snapshot.
-            try await checkPolicy(reason: "ready")
-        } catch {
-            rollbackManager.stop()
-            while rollbackManager.isRunning || rollbackManager.working { try await Task.sleep(for: .milliseconds(100)) }
-            throw error
-        }
-        rollbackManager.stop()
-        let rollbackStopDeadline = Date().addingTimeInterval(15)
-        while rollbackManager.isRunning || rollbackManager.working {
-            if Date() > rollbackStopDeadline { return XCTFail("Restored server did not stop") }
-            try await Task.sleep(for: .milliseconds(100))
-        }
+        try await bootRollback(pair, label: "final", expectedPolicy: "ready")
     }
 }

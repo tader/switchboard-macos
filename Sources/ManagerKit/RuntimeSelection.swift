@@ -285,8 +285,10 @@ final class RuntimeSelection {
                 if let reason {
                     try? atomic(RetentionDiagnostic(reason: reason, retainedPaths: Array(Set(retained)).sorted(), recordedAt: Date()), to: diagnostics)
                     log.notice("Runtime cleanup deferred: \(reason, privacy: .public)")
-                } else {
-                    try? fm.removeItem(at: diagnostics)
+                } else if let entry = try? pinned.entry(diagnostics.lastPathComponent),
+                          entry.st_mode & S_IFMT == S_IFREG {
+                    // The pinned state directory contains other owner data.
+                    _ = unlinkat(pinned.fd, diagnostics.lastPathComponent, 0)
                 }
             }
             guard var retention = try read(Retention.self, at: file) else { return }

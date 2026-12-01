@@ -204,6 +204,10 @@ final class RuntimeSelectionTests: XCTestCase {
         restarted.stop()
         try await waitUntil { !restarted.isRunning && !restarted.working }
         XCTAssertFalse(fm.fileExists(atPath: retention.path))
+        XCTAssertFalse(fm.fileExists(atPath: diagnostics.path))
+        try fm.createDirectory(at: diagnostics, withIntermediateDirectories: false)
+        let diagnosticSentinel = diagnostics.appendingPathComponent("owner-data")
+        try Data("keep".utf8).write(to: diagnosticSentinel)
         if let caseSibling { XCTAssertFalse(fm.fileExists(atPath: caseSibling.path)) }
         for item in [old, cancelled, oldBackup, formerPath, lookalike, nativeLookalike, legacySnapshot, unrelated, loose, cleared, lateLoose] { XCTAssertFalse(fm.fileExists(atPath: item.path), item.path) }
         for item in [active, previous, failed, recoveryRuntime, recoveryBackup, staged] { XCTAssertTrue(fm.fileExists(atPath: item.path), item.path) }
@@ -314,6 +318,7 @@ final class RuntimeSelectionTests: XCTestCase {
         let reconciledPair = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: success))
         XCTAssertEqual(reconciledPair["release"], next.path)
         XCTAssertEqual(reconciledPair["previous"], active.path)
+        XCTAssertEqual(try Data(contentsOf: diagnosticSentinel), Data("keep".utf8))
         XCTAssertFalse(fm.fileExists(atPath: retention.path))
         XCTAssertTrue(fm.fileExists(atPath: recoveryBackup.path))
         XCTAssertTrue(fm.fileExists(atPath: recoveryRuntime.path))

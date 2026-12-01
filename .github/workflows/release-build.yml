@@ -80,7 +80,8 @@ jobs:
           import sys
           from pathlib import Path
           report = Path(sys.argv[1]).read_text()
-          if not re.search(r"Test Case .*testPackagedRepairStartsWithoutManualStartAndKeepsRetention.* passed", report):
+          identifier = "-[ManagerKitTests.DesktopUpdateTests testPackagedRepairStartsWithoutManualStartAndKeepsRetention]"
+          if not re.search(r"^Test Case '" + re.escape(identifier) + r"' passed(?: |$)", report, re.MULTILINE):
               raise SystemExit("Required packaged repair test did not pass")
           if re.search(r"Test Case .* skipped|[1-9][0-9]* tests? skipped", report):
               raise SystemExit("Packaged desktop update tests must not skip")
