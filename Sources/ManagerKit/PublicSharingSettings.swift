@@ -7,7 +7,6 @@ struct PublicSharingSettings: View {
     @State private var switchPrompt = false
     @State private var regeneratePrompt = false
     @State private var stableRotationPrompt = false
-    @State private var rotationToken = ""
     @FocusState private var rotationTriggerFocused: Bool
     @State private var account = ""
     @State private var zone = ""
@@ -48,7 +47,6 @@ struct PublicSharingSettings: View {
                     }
                     .disabled(!session.canRotateStable)
                     .sheet(isPresented: $stableRotationPrompt, onDismiss: {
-                        rotationToken = ""
                         rotationTriggerFocused = session.canRotateStable
                     }) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -57,18 +55,15 @@ struct PublicSharingSettings: View {
                             if !session.stableCleanupPending {
                                 Text("Switchboard reserves a replacement hostname and retires the old route. Update any bookmarks or clients that use the old hostname.")
                             }
-                            SecureField("Cloudflare API token", text: $rotationToken)
-                            HStack {
-                                StableRotationCancelButton { stableRotationPrompt = false }
-                                    .fixedSize()
-                                Spacer()
-                                Button(session.stableCleanupPending ? "Finish cleanup" : "Regenerate") {
-                                    session.rotateStable(provider: CloudflareProvider(token: rotationToken))
+                            StableRotationControls(
+                                confirmTitle: session.stableCleanupPending ? "Finish cleanup" : "Regenerate",
+                                cancel: { stableRotationPrompt = false },
+                                confirm: { token in
+                                    session.rotateStable(provider: CloudflareProvider(token: token))
                                     stableRotationPrompt = false
                                 }
-                                .keyboardShortcut(.defaultAction)
-                                .disabled(rotationToken.isEmpty)
-                            }
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(24)
                         .frame(width: 420)
@@ -135,7 +130,6 @@ struct PublicSharingSettings: View {
     }
 
     private func showStableRotation() {
-        rotationToken = ""
         rotationTriggerFocused = false
         stableRotationPrompt = true
     }
@@ -196,51 +190,151 @@ struct PublicSharingSettings: View {
 }
 
 
-/// AppKit establishes the sheet's first responder when its window becomes key.
-private struct StableRotationCancelButton: NSViewRepresentable {
+/// Keep the entire form in one AppKit key-view loop.
+struct StableRotationControls: NSViewRepresentable {
+    let confirmTitle: String
     let cancel: () -> Void
+    let confirm: (String) -> Void
 
-    func makeNSView(context: Context) -> CancelButton {
-        let button = CancelButton(title: "Cancel", target: nil, action: nil)
-        button.bezelStyle = .rounded
-        button.keyEquivalent = "\u{1b}"
-        button.keyEquivalentModifierMask = []
-        button.target = button
-        button.action = #selector(CancelButton.dismiss)
-        return button
+    func makeNSView(context: Context) -> Form { Form() }
+
+    func updateNSView(_ form: Form, context: Context) {
+        form.cancel = cancel
+        form.confirm = confirm
+        form.confirmButton.title = confirmTitle
     }
 
-    func updateNSView(_ button: CancelButton, context: Context) {
-        button.cancel = cancel
+    final class FocusButton: NSButton {
+        override var acceptsFirstResponder: Bool { isEnabled }
+        var traverse: ((Bool) -> Void)?
+
+        override func keyDown(with event: NSEvent) {
+            if event.keyCode == 48, let traverse {
+                traverse(event.modifierFlags.contains(.shift))
+            } else {
+                super.keyDown(with: event)
+            }
+        }
     }
 
-    final class CancelButton: NSButton {
+    final class Form: NSStackView, NSTextFieldDelegate {
+        let cancelButton = FocusButton(title: "Cancel", target: nil, action: nil)
+        let tokenField = NSSecureTextField()
+        let confirmButton = FocusButton(title: "Regenerate", target: nil, action: nil)
         var cancel: (() -> Void)?
+        var confirm: ((String) -> Void)?
         private var focused = false
 
-        override var acceptsFirstResponder: Bool { true }
+        init() {
+            super.init(frame: .zero)
+            orientation = .vertical
+            alignment = .leading
+            spacing = 12
+
+            tokenField.placeholderString = "Cloudflare API token"
+            tokenField.setAccessibilityLabel("Cloudflare API token")
+            tokenField.delegate = self
+            tokenField.cell?.sendsActionOnEndEditing = false
+            addArrangedSubview(tokenField)
+            tokenField.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+
+            cancelButton.bezelStyle = .rounded
+            cancelButton.keyEquivalent = "\u{1b}"
+            cancelButton.keyEquivalentModifierMask = []
+            cancelButton.target = self
+            cancelButton.action = #selector(dismiss)
+            confirmButton.bezelStyle = .rounded
+            confirmButton.keyEquivalent = "\r"
+            confirmButton.keyEquivalentModifierMask = []
+            confirmButton.target = self
+            confirmButton.action = #selector(submit)
+            confirmButton.isEnabled = false
+            cancelButton.traverse = { [weak self] backwards in
+                guard let self else { return }
+                self.moveFocus(to: backwards && self.confirmButton.isEnabled ? self.confirmButton : self.tokenField)
+            }
+            confirmButton.traverse = { [weak self] backwards in
+                guard let self else { return }
+                self.moveFocus(to: backwards ? self.tokenField : self.cancelButton)
+            }
+
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let actions = NSStackView(views: [cancelButton, spacer, confirmButton])
+            actions.orientation = .horizontal
+            actions.spacing = 8
+            addArrangedSubview(actions)
+            actions.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+            connectKeyViews()
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func connectKeyViews() {
+            cancelButton.nextKeyView = tokenField
+            tokenField.nextKeyView = confirmButton
+            confirmButton.nextKeyView = cancelButton
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             focused = false
             NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
             guard let window else { return }
-            window.initialFirstResponder = self
+            window.initialFirstResponder = cancelButton
             NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey),
                                                    name: NSWindow.didBecomeKeyNotification, object: window)
             if window.isKeyWindow { windowBecameKey() }
         }
 
         @objc private func windowBecameKey() {
-            // Let SwiftUI and AppKit finish installing the sheet's responder chain first.
             Task { @MainActor [weak self] in
-                guard let self, !self.focused, let window = self.window, window.isKeyWindow,
-                      window.makeFirstResponder(self) else { return }
+                guard let self, !self.focused, let window = self.window, window.isKeyWindow else { return }
+                window.autorecalculatesKeyViewLoop = false
+                self.connectKeyViews()
+                guard window.makeFirstResponder(self.cancelButton) else { return }
                 self.focused = true
-                NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+                NSAccessibility.post(element: self.cancelButton, notification: .focusedUIElementChanged)
             }
         }
 
-        @objc func dismiss() { cancel?() }
+        private func moveFocus(to control: NSControl) {
+            guard window?.makeFirstResponder(control) == true else { return }
+            NSAccessibility.post(element: control, notification: .focusedUIElementChanged)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            switch command {
+            case #selector(NSResponder.insertTab(_:)):
+                moveFocus(to: confirmButton.isEnabled ? confirmButton : cancelButton)
+            case #selector(NSResponder.insertBacktab(_:)):
+                moveFocus(to: cancelButton)
+            default:
+                return false
+            }
+            return true
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            confirmButton.isEnabled = !tokenField.stringValue.isEmpty
+        }
+
+        private func resetToken() {
+            tokenField.abortEditing()
+            tokenField.stringValue = ""
+            confirmButton.isEnabled = false
+        }
+
+        @objc private func dismiss() {
+            resetToken()
+            cancel?()
+        }
+
+        @objc private func submit() {
+            let token = tokenField.stringValue
+            guard !token.isEmpty else { return }
+            resetToken()
+            confirm?(token)
+        }
     }
 }

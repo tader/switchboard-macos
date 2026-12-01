@@ -5,6 +5,54 @@ import XCTest
 @testable import ManagerKit
 
 final class StableRotationFocusTests: XCTestCase {
+    @MainActor func testNativeFormLinksKeyViewsAndResetsTokenOnCancel() async throws {
+        let form = StableRotationControls.Form()
+        XCTAssertTrue(form.cancelButton.nextKeyView === form.tokenField)
+        XCTAssertTrue(form.tokenField.nextKeyView === form.confirmButton)
+        XCTAssertTrue(form.confirmButton.nextKeyView === form.cancelButton)
+        XCTAssertTrue(form.cancelButton.previousKeyView === form.confirmButton)
+        XCTAssertTrue(form.tokenField.previousKeyView === form.cancelButton)
+        XCTAssertTrue(form.confirmButton.previousKeyView === form.tokenField)
+        XCTAssertFalse(form.confirmButton.isEnabled)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.autorecalculatesKeyViewLoop = false
+        window.contentView = form
+        XCTAssertTrue(window.makeFirstResponder(form.cancelButton))
+        func tab(_ button: NSButton, backwards: Bool = false) throws {
+            let characters = backwards ? "\u{19}" : "\t"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: backwards ? .shift : [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: 48))
+            button.keyDown(with: event)
+        }
+        try tab(form.cancelButton)
+        let editor = form.tokenField.currentEditor() as? NSTextView
+        XCTAssertNotNil(editor)
+        if let editor {
+            XCTAssertTrue(form.control(form.tokenField, textView: editor,
+                                       doCommandBy: #selector(NSResponder.insertBacktab(_:))))
+        }
+        XCTAssertTrue(window.firstResponder === form.cancelButton)
+
+        form.tokenField.stringValue = "fixture"
+        form.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: form.tokenField))
+        XCTAssertTrue(form.confirmButton.isEnabled)
+        try tab(form.cancelButton, backwards: true)
+        XCTAssertTrue(window.firstResponder === form.confirmButton)
+        try tab(form.confirmButton)
+        XCTAssertTrue(window.firstResponder === form.cancelButton)
+        var cancelled = false
+        form.cancel = { cancelled = true }
+        form.cancelButton.performClick(nil)
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(form.tokenField.stringValue.isEmpty)
+        XCTAssertFalse(form.confirmButton.isEnabled)
+    }
+
     @MainActor func testKeyboardFocusEntersOnCancelAndReturnsAfterEscape() async throws {
         try XCTSkipUnless(AXIsProcessTrusted(),
                           "Session blocker: the fixture process lacks macOS Accessibility trust.")
@@ -31,7 +79,11 @@ final class StableRotationFocusTests: XCTestCase {
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: PublicSharingSettings(session: session).padding(20))
-        _ = app.setActivationPolicy(.accessory)
+        let priorActivationPolicy = app.activationPolicy()
+        defer { _ = app.setActivationPolicy(priorActivationPolicy) }
+        _ = app.setActivationPolicy(.regular)
+        window.orderFront(nil)
+        await Task.yield()
         app.activate()
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
@@ -52,9 +104,9 @@ final class StableRotationFocusTests: XCTestCase {
                 return nil
             }.value
         }
-        func press(_ character: String, keyCode: UInt16, in window: NSWindow) throws {
+        func press(_ character: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [], in window: NSWindow) throws {
             for type in [NSEvent.EventType.keyDown, .keyUp] {
-                let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers,
                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
                     characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode))
                 app.postEvent(event, atStart: false)
@@ -69,8 +121,17 @@ final class StableRotationFocusTests: XCTestCase {
                           "Session blocker: the fixture app did not activate and obtain a key window. Unlock the macOS session and rerun.")
 
         let triggerName = "Regenerate Stable Link"
-        for pointer in [true, false] {
-            if pointer {
+        for openingKey in [nil, (" ", UInt16(49)), ("\r", UInt16(36))] {
+            if let openingKey {
+                for _ in 0..<12 {
+                    if await focusedLabel() == triggerName { break }
+                    try press("\t", keyCode: 48, in: window)
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                let trigger = await focusedLabel()
+                XCTAssertEqual(trigger, triggerName)
+                try press(openingKey.0, keyCode: openingKey.1, in: window)
+            } else {
                 let located = await control(named: triggerName)
                 let trigger = try XCTUnwrap(located)
                 let screen = try XCTUnwrap(NSScreen.screens.first).frame
@@ -82,15 +143,6 @@ final class StableRotationFocusTests: XCTestCase {
                         context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
                     app.postEvent(event, atStart: false)
                 }
-            } else {
-                for _ in 0..<12 {
-                    if await focusedLabel() == triggerName { break }
-                    try press("\t", keyCode: 48, in: window)
-                    try await Task.sleep(for: .milliseconds(40))
-                }
-                let trigger = await focusedLabel()
-                XCTAssertEqual(trigger, triggerName)
-                try press(" ", keyCode: 49, in: window)
             }
             let sheetDeadline = ContinuousClock.now + .seconds(3)
             while window.attachedSheet?.isKeyWindow != true, ContinuousClock.now < sheetDeadline {
@@ -105,17 +157,28 @@ final class StableRotationFocusTests: XCTestCase {
             XCTAssertEqual(token?.subrole, kAXSecureTextFieldSubrole as String)
             let regenerate = await control(named: "Regenerate")
             XCTAssertEqual(regenerate?.enabled, false)
-            for _ in 0..<8 {
-                if await focusedLabel() == "Cloudflare API token" { break }
-                try press("\t", keyCode: 48, in: sheet)
-                try await Task.sleep(for: .milliseconds(40))
-            }
+            try press("\t", keyCode: 48, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
             let tokenFocus = await focusedLabel()
             XCTAssertEqual(tokenFocus, "Cloudflare API token")
+            try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
+            let backToCancel = await focusedLabel()
+            XCTAssertEqual(backToCancel, "Cancel")
+            try press("\t", keyCode: 48, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
             try press("x", keyCode: 7, in: sheet)
             try await Task.sleep(for: .milliseconds(100))
             let enabled = await control(named: "Regenerate")
             XCTAssertEqual(enabled?.enabled, true)
+            try press("\t", keyCode: 48, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
+            let confirmFocus = await focusedLabel()
+            XCTAssertEqual(confirmFocus, "Regenerate")
+            try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
+            try await Task.sleep(for: .milliseconds(100))
+            let backToToken = await focusedLabel()
+            XCTAssertEqual(backToToken, "Cloudflare API token")
             try press("\u{1b}", keyCode: 53, in: sheet)
             try await Task.sleep(for: .milliseconds(400))
             XCTAssertNil(window.attachedSheet)
