@@ -7,10 +7,10 @@ struct ApplicationInstallation: Sendable {
     let applications: URL
     var destination: URL { applications.appendingPathComponent("Switchboard.app") }
 
-    static func needsPrompt(bundleURL: URL, identifier: String?) -> Bool {
+    static func needsPrompt(bundleURL: URL, identifier: String?, applications: URL = URL(fileURLWithPath: "/Applications")) -> Bool {
         guard bundleURL.pathExtension == "app", identifier == "nl.tader.Switchboard" else { return false }
         let path = bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
-        return !path.hasPrefix("/Applications/")
+        return !path.hasPrefix(applications.resolvingSymlinksInPath().standardizedFileURL.path + "/")
     }
 
     var destinationExists: Bool {
@@ -42,7 +42,7 @@ struct ApplicationInstallation: Sendable {
 @MainActor public enum ApplicationInstallPrompt {
     /// False means the launch ended before any manager, updater or service was initialized.
     public static func continueLaunch(bundle: Bundle = .main, applications: URL = URL(fileURLWithPath: "/Applications")) async -> Bool {
-        guard ApplicationInstallation.needsPrompt(bundleURL: bundle.bundleURL, identifier: bundle.bundleIdentifier) else { return true }
+        guard ApplicationInstallation.needsPrompt(bundleURL: bundle.bundleURL, identifier: bundle.bundleIdentifier, applications: applications) else { return true }
         let installation = ApplicationInstallation(source: bundle.bundleURL, applications: applications)
         if installation.destinationExists { return conflict(installation) }
         guard installation.canInstall else { return manual(source: installation.source, failed: false) }

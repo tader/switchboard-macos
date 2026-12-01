@@ -11,10 +11,14 @@ final class ApplicationInstallationTests: XCTestCase {
     }
 
     func testResolvedParentSymlinkUsesApplicationsLocation() throws {
-        let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/Applications")
-        defer { try? FileManager.default.removeItem(at: link) }
-        XCTAssertFalse(ApplicationInstallation.needsPrompt(bundleURL: link.appendingPathComponent("Switchboard.app"), identifier: "nl.tader.Switchboard"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let applications = root.appendingPathComponent("Applications")
+        let bundle = applications.appendingPathComponent("Switchboard.app")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = root.appendingPathComponent("Linked Applications")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: applications.path)
+        XCTAssertFalse(ApplicationInstallation.needsPrompt(bundleURL: link.appendingPathComponent("Switchboard.app"), identifier: "nl.tader.Switchboard", applications: applications))
     }
 
     func testInstallAndConflictingDestinationPreserveSourceAndInstalledContents() throws {
