@@ -25,6 +25,7 @@ final class SharingOwnerLossTests: XCTestCase {
         XCTAssertNotNil(owned.origin)
         let manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
         manager.settings.dataPath = root.path
+        manager.experimentalPolicy.setEnabled(true)
         let session = manager.sharingSession
         session.attach(owned)
         session.ownerLost()

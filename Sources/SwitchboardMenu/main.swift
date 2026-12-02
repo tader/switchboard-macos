@@ -10,6 +10,7 @@ import ServiceManagement
     var model: Manager!
     var appUpdater: AppUpdater!
     var terminating = false
+    var sharingShutdownVerified = false
     var smokeTimer: Timer?
     var smokeTicks = 0
     var smokeRestarted = false
@@ -90,8 +91,22 @@ import ServiceManagement
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); model.log(window?.isVisible == true ? "window-visible" : "window-hidden")
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.isRunning || model.isInstalling else { return .terminateNow }
-        if !terminating { terminating = true; model.onStopped = { DispatchQueue.main.async { NSApp.terminate(nil) } }; model.stop() }
+        guard let model else { return .terminateNow }
+        if sharingShutdownVerified && !model.isRunning && !model.isInstalling { return .terminateNow }
+        if !terminating {
+            terminating = true
+            Task { @MainActor in
+                guard await model.finishExperimentalSession() else {
+                    terminating = false
+                    model.settingsEditor.pane = .advanced
+                    showSettings()
+                    return
+                }
+                sharingShutdownVerified = true
+                model.onStopped = { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                model.stop()
+            }
+        }
         return .terminateCancel
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if model != nil { showSettings() }; return true }

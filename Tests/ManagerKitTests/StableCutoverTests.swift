@@ -30,6 +30,7 @@ final class StableCutoverTests: XCTestCase {
             "sharing": ["protocol": 2, "priorityStop": true, "ingress": "loopback-tls",
                         "proof": "manager-https-v2", "instance": "old-core", "modes": ["stable"]]
         ])
+        manager.experimentalPolicy.setEnabled(true)
         manager.sharingProof = { _, _, _, _ in }
         manager.sharingDiscovery = { _ in throw PublicSharingProofError.discoveryMismatch }
         var operations: [String] = []

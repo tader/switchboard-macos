@@ -1,6 +1,6 @@
 import Foundation
 
-struct CloudflareProvider {
+@MainActor struct CloudflareProvider {
     struct Zone: Sendable {
         let account: String
         let id: String
@@ -36,10 +36,14 @@ struct CloudflareProvider {
                         newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 
+    var authorization: () throws -> Void = { try Task.checkCancellation() }
+    func fenced(_ check: @escaping () throws -> Void) -> Self {
+        var copy = self; copy.authorization = check; return copy
+    }
     let token: String
     var fixtureTransport: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
 
-    static func identifier(_ value: String) -> Bool {
+    nonisolated static func identifier(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy {
             (48...57).contains($0) || (97...102).contains($0)
         }
@@ -171,6 +175,7 @@ struct CloudflareProvider {
     }
 
     private func request<Result: Decodable>(_ method: String, _ path: String, _ body: [String: Any]? = nil) async throws -> Result {
+        try authorization()
         guard let url = URL(string: "https://api.cloudflare.com/client/v4/" + path),
               url.scheme == "https", url.host == "api.cloudflare.com", url.fragment == nil else {
             throw ManagerError.invalid("The Cloudflare resource path is invalid.")
@@ -193,6 +198,7 @@ struct CloudflareProvider {
             defer { session.invalidateAndCancel() }
             (bytes, response) = try await session.data(for: request)
         }
+        try authorization()
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
               let reply = try? JSONDecoder().decode(Reply<Result>.self, from: bytes),
               reply.success, let result = reply.result else {

@@ -46,7 +46,7 @@ final class UITests: XCTestCase {
                 window.appearance = NSAppearance(named:appearance)
                 let settings = SettingsView(model: manager, initiallyAdvanced: false, appUpdater: mode == "updates-unavailable" ? AppUpdater(enabled: false) : AppUpdater(previewVersion: "0.3.0"), tokenStatus: { false }, initiallyExpandedToken: true)
                 let content = mode.hasPrefix("updates") ? AnyView(settings) : mode.hasPrefix("recovery") ? AnyView(AccountRecoveryView(model: manager)) : AnyView(SettingsView(model: manager, initiallyAdvanced: mode == "advanced", appUpdater: AppUpdater(previewVersion: "1.0.0"), tokenStatus: { false }))
-                if mode == "sharing" { manager.settingsEditor.pane = .sharing }
+                if mode == "sharing" { manager.experimentalPolicy.setEnabled(true); manager.settingsEditor.pane = .sharing }
                 let host = NSHostingView(rootView: content.frame(width: CGFloat(width), height: 700).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme,name == "dark" ? .dark : .light)); host.appearance = window.appearance; window.contentView=host
                 window.contentView?.layoutSubtreeIfNeeded(); window.display()
                 try await Task.sleep(for: .milliseconds(100))

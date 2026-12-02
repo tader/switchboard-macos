@@ -20,6 +20,21 @@ struct PublicSharingSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Public Sharing").font(.headline)
+                    .accessibilityLabel("Public Sharing, experimental")
+                Label { Text("Experimental") } icon: { Image(nsImage: ExperimentalIcon.image).accessibilityHidden(true) }
+                    .labelStyle(.titleAndIcon)
+                    .accessibilityElement(children: .ignore).accessibilityLabel("Experimental")
+            }
+            if session.waitingForExplicitStart {
+                Text("Select Start to share. Saved automatic start settings resume after sharing starts successfully.")
+                    .font(.callout)
+            }
+            if session.eligibilitySaveFailed {
+                Text("Public sharing started. Automatic start will stay off until Switchboard can save your preference.")
+                Button("Retry saving") { session.retryEligibility() }
+            }
             Picker("Sharing mode", selection: Binding(get: { mode }, set: { value in
                 destination = value
                 switchPrompt = value != mode
@@ -152,9 +167,14 @@ struct PublicSharingSettings: View {
                 setupFailure = nil
                 let provider = CloudflareProvider(token: token)
                 let account = account, zone = zone
+                let epoch = session.consentEpoch
                 Task {
                     defer { verifying = false }
-                    do { plan = try await provider.verify(account: account, zone: zone) }
+                    do {
+                        let verified = try await provider.verify(account: account, zone: zone)
+                        guard session.consentEnabled, session.consentEpoch == epoch else { return }
+                        plan = verified
+                    }
                     catch { setupFailure = error.localizedDescription }
                 }
             }
@@ -178,7 +198,7 @@ struct PublicSharingSettings: View {
         LabeledContent(label) {
             Text(url).textSelection(.enabled)
             Button("Copy") {
-                guard Self.copy(url, to: .general) else { return }
+                guard session.consentEnabled, session.urls != nil, Self.copy(url, to: .general) else { return }
                 copied = label
                 NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                     userInfo: [.announcement: "Copied \(label)", .priority: NSAccessibilityPriorityLevel.medium.rawValue])

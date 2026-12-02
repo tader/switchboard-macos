@@ -36,6 +36,15 @@ import AppKit
             let item = NSMenuItem(title: "Sign in to connections (\(count))", action: #selector(connections), keyEquivalent: "")
             item.target = self; menu.insertItem(item, at: 0)
         }
+        if let sharing = menu.items.first(where: { $0.action == #selector(publicSharing) }), !manager.experimentalFeaturesEnabled {
+            menu.removeItem(sharing)
+        } else if manager.experimentalFeaturesEnabled && !menu.items.contains(where: { $0.action == #selector(publicSharing) }) {
+            let item = NSMenuItem(title: "Public Sharing (Experimental)…", action: #selector(publicSharing), keyEquivalent: "")
+            item.target = self
+            item.image = ExperimentalIcon.image
+            item.image?.isTemplate = true
+            menu.insertItem(item, at: min(2, menu.numberOfItems))
+        }
         for item in menu.items {
             switch item.action {
             case #selector(openBrowser): item.isEnabled = manager.canOpenBrowser
@@ -62,7 +71,7 @@ import AppKit
         if manager.connectionSignInCount > 0 { item("Sign in to connections (\(manager.connectionSignInCount))", #selector(connections)) }
         item("Open Switchboard", #selector(openBrowser), enabled: manager.canOpenBrowser)
         item("Settings…", #selector(settings), key: ",")
-        item("Public Sharing…", #selector(publicSharing))
+        refreshMenu(menu)
         menu.addItem(.separator())
         item(manager.isRunning ? "Stop" : "Start", #selector(toggle), enabled: !manager.working)
         item("Restart", #selector(restart), enabled: manager.isRunning && !manager.working)
@@ -76,7 +85,7 @@ import AppKit
     @objc private func openBrowser() { manager.open() }
     @objc private func connections() { manager.openConnections() }
     @objc private func publicSharing() {
-        manager.settingsEditor.pane = .sharing
+        manager.openPublicSharing()
         showSettings()
     }
     @objc private func settings() { showSettings() }

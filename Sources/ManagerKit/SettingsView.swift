@@ -9,6 +9,7 @@ public struct SettingsView: View {
     private var advanced: Bool { editor.pane == .advanced }
     @FocusState private var focusedField: Settings.Field?
     @FocusState private var navigationFocused: Bool
+    @FocusState private var experimentalFocused: Bool
     @State private var tokenExpanded = false
     @State private var pendingInstall: RuntimeRelease?
     @State private var confirmLockRecovery = false
@@ -31,7 +32,7 @@ public struct SettingsView: View {
     public var body: some View {
         VStack(spacing: 0) {
             Picker("Settings pane", selection: $editor.pane) {
-                ForEach(SettingsEditor.Pane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(editor.visiblePanes, id: \.self) { Text($0.rawValue).accessibilityLabel($0 == .sharing ? "Public Sharing, experimental" : $0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().focused($navigationFocused).padding(.horizontal, 24).padding(.top, 16)
             header.padding(24)
             Divider()
@@ -46,9 +47,13 @@ public struct SettingsView: View {
                         switch editor.pane {
                         case .advanced: advancedSettings
                         case .general: generalSettings
-                        case .sharing: PublicSharingSettings(session: model.sharingSession)
+                        case .sharing: if model.experimentalFeaturesEnabled { PublicSharingSettings(session: model.sharingSession) }
                         }
                     }.padding(24).frame(maxWidth: 660, alignment: .leading).frame(maxWidth: .infinity)
+                }
+                .onChange(of: editor.experimentalOpenRequested) { _, _ in
+                    proxy.scrollTo("experimental-features", anchor: .top)
+                    navigationFocused = false; focusedField = nil; experimentalFocused = true
                 }
                 .onChange(of: editor.validationAttempt) { _, _ in
                     if let field = editor.firstInvalidField { navigationFocused = false; proxy.scrollTo(field, anchor: .center); focusedField = field }
@@ -73,7 +78,9 @@ public struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshLoginStatus() }
         .onChange(of: editor.pane) { _, pane in
             if pane == .advanced, let field = editor.firstInvalidField { navigationFocused = false; focusedField = field }
-            else { navigationFocused = true }
+            else if pane == .advanced && editor.experimentalOpenRequested > 0 && !model.experimentalFeaturesEnabled {
+                navigationFocused = false; focusedField = nil; experimentalFocused = true
+            } else { navigationFocused = true }
             announce(pane.rawValue + " settings")
         }
         .onChange(of: model.phase) { _, _ in announce(statusText) }
@@ -318,6 +325,11 @@ public struct SettingsView: View {
     }
     private var advancedSettings: some View {
         VStack(alignment: .leading, spacing: 24) {
+            ExperimentalSettings(policy: model.experimentalPolicy, focused: $experimentalFocused)
+                .id("experimental-features")
+            if editor.experimentalOpenRequested > 0 && !model.experimentalFeaturesEnabled {
+                Text("Enable experimental features to open Public Sharing.")
+            }
             if !model.canEditPaths {
                 Text("Stop Switchboard before changing folders or network settings.")
                 if model.isRunning { Button("Stop Switchboard") { model.stop() }.disabled(model.working) }
