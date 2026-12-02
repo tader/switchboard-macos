@@ -88,7 +88,7 @@ struct PublicSharingSettings: View {
                     .disabled(!session.canStop || session.status == "Stopping…")
             }
             if session.status == "Checking public access…" {
-                Text("Allow up to 45 seconds for the public link to become reachable. Stop cancels the check.")
+                Text("Reaching the public address can take up to 45 seconds. Checking API settings and stopping the helper can add time. Stop cancels the check.")
                     .font(.callout)
             }
             if let failure = session.failure {

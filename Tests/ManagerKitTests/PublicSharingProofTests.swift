@@ -95,8 +95,8 @@ final class PublicSharingProofTests: XCTestCase {
 
     func testMissingResponseRespectsRemainingProofDeadline() async throws {
         let start = Date()
-        let attempt = Task { try await Self.verify("stall", expiresIn: 2.2) }
-        let watchdog = Task {
+        let attempt = Task { @Sendable in try await Self.verify("stall", expiresIn: 2.2) }
+        let watchdog = Task { @Sendable in
             try await Task.sleep(for: .seconds(4))
             attempt.cancel()
         }
@@ -111,7 +111,7 @@ final class PublicSharingProofTests: XCTestCase {
     }
 
     func testCancellationInterruptsNativeRequest() async throws {
-        let attempt = Task { try await Self.verify("stall") }
+        let attempt = Task { @Sendable in try await Self.verify("stall") }
         try await Task.sleep(for: .milliseconds(100))
         let start = Date()
         attempt.cancel()

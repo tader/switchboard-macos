@@ -70,3 +70,28 @@ Existing core fixtures exercise actual loopback TLS separately. No live tunnel,
 system DNS change, installed-app replacement, interactive keyboard/VoiceOver check,
 Intel test or release was performed. Independent review and the decision about
 any network-specific follow-up or patch release belong to Mika.
+
+## CI compatibility and wording follow-up
+
+The original PR passed independent local review, but both CI architectures rejected
+the two unannotated asynchronous Task closures in PublicSharingProofTests as
+non-Sendable. The request tasks and their cancellation watchdog now explicitly
+use `@Sendable`. No verifier, deadline, IPC or Stop implementation changed.
+
+The checking guidance now explicitly limits 45 seconds to reaching the public
+address, and explains that checking API settings and stopping the helper can add
+time. It retains the cancellation guidance. Updated light and dark renders fit
+at 460 and 560 points.
+
+On Xcode 27.2 / Swift 6.4.2, all 13 affected arm64 proof, lifecycle and IPC tests
+passed, including the production proof budget (44.7 seconds), Stop, and retry.
+The five PublicSharingProofTests also compiled for x86_64 with complete strict
+concurrency checking and passed under Rosetta using an explicitly x86_64 XCTest
+runner. SwiftPM's default test helper could not load that architecture in its
+arm64 process; direct execution of the same bundle succeeded.
+
+The CI image manifests list Xcode 16.4 as their default; that toolchain is not
+installed on this runtime. Local results establish Swift 6.4.2 compatibility,
+including Rosetta execution, rather than a native Intel or matching-CI-toolchain
+pass. CI must verify the updated head on its own runners. Live DNS/TLS remains
+unverified, and Mika owns independent re-verification and release coordination.
