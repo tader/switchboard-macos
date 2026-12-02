@@ -5,6 +5,32 @@ enum PublicSharingProofError: Error {
 }
 
 struct PublicSharingProof {
+    static func failureMessage(for error: Error) -> String? {
+        if let network = error as? URLError {
+            switch network.code {
+            case .cannotFindHost, .dnsLookupFailed:
+                return "The public hostname could not be found (DNS). Try Start again. If it persists, check your network’s DNS settings."
+            case .timedOut:
+                return "The public access check timed out. Check your connection and try Start again."
+            case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost:
+                return "The public link could not be reached. Check your connection and try Start again."
+            case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+                return "A secure connection to the public link could not be verified. Check your network and try Start again."
+            default: break
+            }
+        }
+        guard let proof = error as? PublicSharingProofError else { return nil }
+        switch proof {
+        case .invalidOrigin, .invalidChallenge:
+            return "The public link’s verification details are invalid or expired. Try Start again."
+        case .unexpectedResponse:
+            return "The public link did not return Switchboard’s verification response. Try Start again."
+        case .discoveryMismatch:
+            return "The public link’s API settings could not be verified. Try Start again."
+        }
+    }
+
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -27,7 +53,8 @@ struct PublicSharingProof {
         return url
     }
 
-    static func verify(origin: URL, probe: String, expected: String, expiresAt: Date) async throws {
+    static func verify(origin: URL, probe: String, expected: String, expiresAt: Date,
+                       configuration: URLSessionConfiguration = .ephemeral) async throws {
         guard let url = URL(string: probe), let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == "https", components.host == origin.host,
               components.port == nil, components.user == nil, components.password == nil, components.fragment == nil,
@@ -37,7 +64,8 @@ struct PublicSharingProof {
               !expected.isEmpty, expected.utf8.count <= 1024, expiresAt.timeIntervalSinceNow > 1 else {
             throw PublicSharingProofError.invalidChallenge
         }
-        let bytes = try await get(url, timeout: min(8, expiresAt.timeIntervalSinceNow - 1), limit: 1024)
+        let bytes = try await get(url, timeout: min(8, expiresAt.timeIntervalSinceNow - 1), limit: 1024,
+                                  configuration: configuration)
         guard Date() < expiresAt, bytes == Data(expected.utf8) else {
             throw PublicSharingProofError.unexpectedResponse
         }
@@ -61,9 +89,10 @@ struct PublicSharingProof {
         }
     }
 
-    private static func get(_ url: URL, timeout: TimeInterval, limit: Int) async throws -> Data {
+    private static func get(_ url: URL, timeout: TimeInterval, limit: Int,
+                            configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
         guard timeout > 0 else { throw PublicSharingProofError.invalidChallenge }
-        let config = URLSessionConfiguration.ephemeral
+        let config = configuration.copy() as! URLSessionConfiguration
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
