@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.8.1...switchboard-macos-v0.9.0) (2026-12-02)
+
+
+### Features
+
+* gate Public Sharing behind experimental opt-in ([5d6aa18](https://github.com/tader/switchboard-macos/commit/5d6aa18598e0b6e84215880db31a058fdd5c5cdd))
+* gate Public Sharing behind experimental opt-in ([bddd270](https://github.com/tader/switchboard-macos/commit/bddd2706d58c7b74a4d7557f0d5dba7234096c52))
+
 ## [0.8.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.8.0...switchboard-macos-v0.8.1) (2026-12-02)
 
 
