@@ -71,6 +71,7 @@ final class StableRotationFocusTests: XCTestCase {
             "sharing": ["protocol": 2, "priorityStop": true, "ingress": "loopback-tls",
                         "proof": "manager-https-v2", "instance": "fixture", "modes": ["stable"]]
         ])
+        manager.experimentalPolicy.setEnabled(true)
         let session = manager.sharingSession
         session.updateReadiness()
         await session.select(.stable)

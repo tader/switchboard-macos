@@ -14,6 +14,7 @@ final class StableSetupLifecycleTests: XCTestCase {
         let manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
         manager.settings.dataPath = root.path
         manager.settings.statePath = root.appendingPathComponent("state").path
+        manager.experimentalPolicy.setEnabled(true)
         let session = manager.sharingSession
         let modeKey = "public-sharing:" + root.appendingPathComponent(".public-sharing").path + ":mode"
         defer { UserDefaults.standard.removeObject(forKey: modeKey) }

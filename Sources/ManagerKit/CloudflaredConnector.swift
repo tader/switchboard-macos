@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @MainActor final class CloudflaredConnector {
     private static let supervise = """
@@ -6,16 +7,19 @@ import Foundation
     shift
     cleanup() { /bin/rm -f -- "$run_directory/connector-token"; }
     trap cleanup EXIT
-    "$@" </dev/null &
+    /bin/bash -c '
+        run_directory=$1; shift
+        trap "exit 0" TERM HUP INT
+        while [ ! -f "$run_directory/authorized" ]; do sleep .01; done
+        exec "$@" </dev/null
+    ' switchboard-connector "$run_directory" "$@" &
     child=$!
+    echo "$child" > "$run_directory/child.pid"
     parent=$$
     stop() {
         trap '' TERM HUP INT
-        kill -TERM "$child" 2>/dev/null
-        (sleep 3; kill -KILL "$child" 2>/dev/null) &
-        killer=$!
+        if jobs -pr | /usr/bin/grep -qx "$child"; then kill -TERM "$child" 2>/dev/null; fi
         wait "$child" 2>/dev/null
-        kill "$killer" 2>/dev/null
         kill "$watcher" 2>/dev/null
         exit 0
     }
@@ -35,10 +39,13 @@ import Foundation
     private let output = Pipe()
     private let directory: URL
     private var buffer = Data()
+    private var ownership = ConnectorOwnership()
     private(set) var origin: URL?
     private(set) var invalidAnnouncement = false
     var onExit: (() -> Void)?
-    var isRunning: Bool { process.isRunning }
+    var isRunning: Bool {
+        process.isRunning || ownership.connector.map { !$0.exited } == true
+    }
 
     init(helper: URL, directory: URL, ingress: URL, ca: URL, token: String? = nil) throws {
         self.directory = directory
@@ -72,11 +79,33 @@ import Foundation
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.output.fileHandleForReading.readabilityHandler = nil
-                try? FileManager.default.removeItem(at: self.directory)
+                // Ownership evidence remains until both processes are observed exited.
                 self.onExit?()
             }
         }
+        try ownership.save(directory)
         try process.run()
+        do {
+            ownership.supervisor = OwnedProcess.read(process.processIdentifier)
+            guard ownership.supervisor != nil else { throw PublicSharingIPCError.interrupted }
+            try ownership.save(directory)
+            for _ in 0..<100 {
+                if let value = try? String(contentsOf: directory.appendingPathComponent("child.pid"), encoding: .utf8),
+                   let pid = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   let identity = OwnedProcess.read(pid) {
+                    ownership.connector = identity
+                    break
+                }
+                usleep(10_000)
+            }
+            guard ownership.connector != nil else { throw PublicSharingIPCError.interrupted }
+            ownership.authorized = true
+            try ownership.save(directory)
+            try DurableFile.write(Data(), directory.appendingPathComponent("authorized"))
+        } catch {
+            close()
+            throw error
+        }
     }
 
     private func consume(_ bytes: Data) {
@@ -109,15 +138,18 @@ import Foundation
 
     func close() {
         try? lease.fileHandleForWriting.close()
+        ownership.connector?.signal(SIGTERM)
+        ownership.supervisor?.signal(SIGTERM)
     }
 
     func waitForExit() async -> Bool {
         close()
-        for _ in 0..<50 {
-            if !process.isRunning { return true }
+        for tick in 0..<50 {
+            if tick == 30 { ownership.connector?.signal(SIGKILL) }
+            if !isRunning { return true }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        return !process.isRunning
+        return !isRunning
     }
 
     deinit {

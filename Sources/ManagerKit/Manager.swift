@@ -31,6 +31,27 @@ import LocalAuthentication
     @Published public var loginError: String?
     public private(set) lazy var settingsEditor = SettingsEditor(settings: settings)
     let publicSharingIPC = PublicSharingIPC()
+    let experimentalPolicy: ExperimentalPolicy
+    public var experimentalFeaturesEnabled: Bool { experimentalPolicy.enabled }
+    public func openPublicSharing() {
+        settingsEditor.pane = experimentalPolicy.enabled ? .sharing : .advanced
+        if !experimentalPolicy.enabled { settingsEditor.experimentalOpenRequested += 1 }
+        onChange?()
+    }
+    var sharingCoreIdentity: OwnedProcess? {
+        let lock = URL(fileURLWithPath: settings.dataPath).appendingPathComponent(".server-lock")
+        guard let data = try? Data(contentsOf: lock),
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pid = fields["pid"] as? Int32 else { return nil }
+        return OwnedProcess.read(pid)
+    }
+    public func finishExperimentalSession() async -> Bool {
+        experimentalPolicy.beginExit()
+        let confirmed = await sharingSession.stop()
+        guard confirmed else { experimentalPolicy.cancelExit(); return false }
+        do { try experimentalPolicy.cleanExit(); return true }
+        catch { experimentalPolicy.cancelExit(); return false }
+    }
     lazy var sharingSession = SharingSession(manager: self)
     private var lastStatusAt: Date?
     public var statusDescription: String {
@@ -230,10 +251,21 @@ import LocalAuthentication
     public var canEditPaths: Bool { !isRunning && !working }
     public init(settingsURL: URL) {
         self.settingsURL = settingsURL
+        self.experimentalPolicy = ExperimentalPolicy(file: settingsURL.deletingLastPathComponent().appendingPathComponent("experimental-features.json"))
         self.settings = (try? Settings.load(settingsURL)) ?? Settings()
         do { try RuntimeSelection.recover(settingsURL: settingsURL, settings: &settings) }
         catch { self.error = "Installation recovery failed. Preserve the updater folder and retry: " + error.localizedDescription }
         refreshLoginStatus()
+        settingsEditor.sharingAllowed = experimentalPolicy.enabled
+        experimentalPolicy.onEnable = { [weak self] in self?.sharingSession.consentChanged() }
+        experimentalPolicy.onDisable = { [weak self] in self?.sharingSession.consentRevoked() }
+        experimentalPolicy.onChange = { [weak self] in
+            guard let self else { return }
+            self.settingsEditor.sharingAllowed = self.experimentalPolicy.enabled
+            self.sharingSession.objectWillChange.send()
+            self.objectWillChange.send(); self.onChange?()
+        }
+        sharingSession.recoverOnLaunch()
     }
     public func checkReleases(more: Bool = false) {
         guard !checkingReleases else { return }
@@ -555,7 +587,10 @@ import LocalAuthentication
     }
     func sharingCommand(_ operation: String, mode: PublicSharingMode? = nil,
                         parameters: [String: String] = [:]) async throws -> PublicSharingReply {
-        try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
+        if !["stop", "revoke", "suspend", "status"].contains(operation), !experimentalPolicy.allowsActivation {
+            throw PublicSharingIPCError.unavailable
+        }
+        return try await publicSharingIPC.send(operation: operation, mode: mode, parameters: parameters, write: writeCommand)
     }
     var sharingProof: (URL, String, String, Date) async throws -> Void = {
         try await PublicSharingProof.verify(origin: $0, probe: $1, expected: $2, expiresAt: $3)
@@ -631,9 +666,22 @@ import LocalAuthentication
     public func stop() { publicSharingIPC.invalidate(); sharingSession.ownerStopping(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
     /// Defer Sparkle's relaunch until owned processes and any install cleanup have finished.
     public func prepareForAppUpdate(_ completion: @escaping () -> Void) -> Bool {
-        guard isRunning || isInstalling else { return false }
-        onStopped = { [weak self] in self?.onStopped = nil; completion() }
-        stop()
+        if !sharingSession.canStop && !experimentalPolicy.shutdownPending && !experimentalPolicy.record.shutdownPending {
+            experimentalPolicy.beginExit()
+            do { try experimentalPolicy.cleanExit() }
+            catch { experimentalPolicy.cancelExit(); return true }
+            guard isRunning || isInstalling else { return false }
+            onStopped = { [weak self] in self?.onStopped = nil; completion() }
+            stop()
+            return true
+        }
+        Task { [weak self] in
+            guard let self, await self.finishExperimentalSession() else { return }
+            if self.isRunning || self.isInstalling {
+                self.onStopped = { [weak self] in self?.onStopped = nil; completion() }
+                self.stop()
+            } else { completion() }
+        }
         return true
     }
     public func restart() { onStopped = { [weak self] in self?.onStopped = nil; self?.requestStart() }; stop() }

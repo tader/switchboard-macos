@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import ManagerKit
 
-final class StableRotationTests: XCTestCase {
+@MainActor final class StableRotationTests: XCTestCase {
     func testJournalSelectsTheCorrectRouteBeforeAndAfterCommit() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

@@ -31,6 +31,7 @@ final class StoppedStableRotationTests: XCTestCase {
         "proof":"manager-https-v2","instance":"fixture","modes":["stable"]}}
         """
         manager.receive(Data(status.split(whereSeparator: \.isNewline).joined().utf8) + Data([10]))
+        manager.experimentalPolicy.setEnabled(true)
         let session = manager.sharingSession
         XCTAssertFalse(session.autostart(.instant))
         XCTAssertFalse(session.autostart(.stable))

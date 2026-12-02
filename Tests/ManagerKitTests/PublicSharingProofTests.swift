@@ -139,7 +139,8 @@ final class PublicSharingProofTests: XCTestCase {
         manager.settings.dataPath = root.appendingPathComponent("data").path
         manager.settings.statePath = root.appendingPathComponent("state").path
         manager.phase = "Running"
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        manager.experimentalPolicy.setEnabled(true)
         try setHelperOrigin(origin)
         let helper = root.appendingPathComponent("helper")
         session.installHelper = { _ in helper }

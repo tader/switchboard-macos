@@ -45,10 +45,11 @@ struct StableRotation: Codable {
     var retained: CloudflareProvider.Reservation { committed ? replacement : old }
     var retired: CloudflareProvider.Reservation { committed ? old : replacement }
 
-    func finish(in directory: URL, provider: CloudflareProvider) async throws {
+    @MainActor func finish(in directory: URL, provider: CloudflareProvider) async throws {
         guard intent == nil else { throw PublicSharingIPCError.interrupted }
         try await provider.setRoutes([retained], ca: directory.appendingPathComponent("origin-ca.pem"))
         try await provider.retireDNS(retired)
+        try provider.authorization()
         try JSONEncoder().encode(retained).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
         try FileManager.default.removeItem(at: Self.file(in: directory))
     }

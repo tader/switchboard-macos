@@ -23,11 +23,58 @@ import Foundation
     private var automaticAttempted = false
     private var rotationPending = false
     private var activeGeneration: String?
+    private var recovery: Task<Void, Never>?
+    private var legacyRecoveryRequested = false
+    private let policy: ExperimentalPolicy
+    var waitingForExplicitStart: Bool { policy.waitingForStart }
+    var eligibilitySaveFailed: Bool { policy.hasEligibilityRetry }
+    func retryEligibility() { if urls != nil { policy.retryEligibility() } }
+    var consentEpoch: UUID { policy.epoch }
+    var consentEnabled: Bool { policy.enabled }
+    private func checkConsent(_ epoch: UUID, _ instance: String?) throws {
+        try Task.checkCancellation()
+        guard policy.allowsActivation, policy.epoch == epoch,
+              manager?.publicSharingIPC.capability?.instance == instance else { throw PublicSharingIPCError.interrupted }
+    }
 
-    init(manager: Manager) { self.manager = manager }
+    func consentChanged() {
+        objectWillChange.send()
+        if policy.enabled && recovery == nil { automaticAttempted = false; updateReadiness() }
+    }
+
+    func recoverOnLaunch() {
+        guard manager != nil else { return }
+        // Scan only this installation's helper run directories. Existing saved
+        // autostart and Stable configuration never imply consent.
+        let legacy = manager?.settings.configured == true &&
+            FileManager.default.fileExists(atPath: manager!.settingsURL.path) &&
+            (directory.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+        legacyRecoveryRequested = legacy
+        if policy.shutdownPending || (!policy.enabled && legacy) {
+            let lockExists = manager.map { FileManager.default.fileExists(atPath: URL(fileURLWithPath: $0.settings.dataPath).appendingPathComponent(".server-lock").path) } ?? false
+            policy.adoptLegacyOwner(manager?.sharingCoreIdentity, unresolved: lockExists && manager?.sharingCoreIdentity == nil)
+            consentRevoked()
+        }
+    }
+
+    func consentRevoked() {
+        attempt = UUID(); operation?.cancel(); health?.cancel(); health = nil
+        urls = nil; activeGeneration = nil; automaticAttempted = true
+        policy.invalidateVerifiedStart()
+        guard recovery == nil else { return }
+        policy.shutdownStarted()
+        recovery = Task { [weak self] in
+            guard let self else { return }
+            let confirmed = await stop()
+            if self.policy.stopping { self.policy.shutdownFinished(confirmed) }
+            self.recovery = nil
+        }
+    }
+
+    init(manager: Manager) { self.manager = manager; self.policy = manager.experimentalPolicy }
 
     var canStart: Bool {
-        manager?.publicSharingIPC.capability?.modes.contains(mode) == true &&
+        policy.allowsActivation && recovery == nil && manager?.publicSharingIPC.capability?.modes.contains(mode) == true &&
             !ownerRetiring && !busy && child == nil && !unconfirmedRetirement &&
             (mode == .instant || (reservation != nil && !rotationPending))
     }
@@ -41,7 +88,7 @@ import Foundation
     var stableCleanupPending: Bool { rotationPending }
 
     var canRotateStable: Bool {
-        !ownerRetiring && mode == .stable && reservation != nil && !busy && !unconfirmedRetirement &&
+        policy.allowsActivation && recovery == nil && !ownerRetiring && mode == .stable && reservation != nil && !busy && !unconfirmedRetirement &&
             manager?.publicSharingIPC.capability?.modes.contains(.stable) == true &&
             (child == nil || urls != nil || rotationPending)
     }
@@ -63,11 +110,13 @@ import Foundation
     }
 
     func setAutostart(_ enabled: Bool, for mode: PublicSharingMode) {
+        guard policy.enabled else { return }
         UserDefaults.standard.set(enabled, forKey: preferencesKey + ":autostart:" + mode.rawValue)
         objectWillChange.send()
     }
 
     func capabilityLost() {
+        policy.invalidateVerifiedStart()
         urls = nil
     }
 
@@ -75,6 +124,10 @@ import Foundation
         guard let manager else { return }
         objectWillChange.send()
         if manager.publicSharingIPC.capability == nil { urls = nil }
+        if !policy.enabled {
+            if policy.shutdownPending && recovery == nil { consentRevoked() }
+            return
+        }
         guard !ownerRetiring, !automaticAttempted, manager.publicSharingIPC.capability != nil else { return }
         automaticAttempted = true
         if let stored = UserDefaults.standard.string(forKey: preferencesKey + ":mode"),
@@ -94,12 +147,14 @@ import Foundation
                 failure = "The Stable Link rotation journal needs local recovery."
             }
         }
-        if autostart(mode), canStart { start() }
+        if policy.automaticEligible, autostart(mode), canStart { begin(zone: nil, provider: nil, explicit: false) }
     }
 
     func select(_ destination: PublicSharingMode) async {
-        guard !ownerRetiring, destination != mode else { return }
+        guard policy.enabled, !ownerRetiring, destination != mode else { return }
+        let consent = policy.epoch
         if canStop, !(await stop()) { return }
+        guard policy.enabled, policy.epoch == consent else { return }
         mode = destination
         UserDefaults.standard.set(mode.rawValue, forKey: preferencesKey + ":mode")
     }
@@ -112,6 +167,9 @@ import Foundation
     func rotateStable(provider: CloudflareProvider) {
         guard canRotateStable, let reservation, let manager, let directory else { return }
         let current = attempt
+        let consent = policy.epoch
+        let instance = manager.publicSharingIPC.capability?.instance
+        let provider = provider.fenced { try self.checkConsent(consent, instance) }
         let liveChild = child
         let previousGeneration = activeGeneration
         let previousURLs = urls
@@ -134,9 +192,11 @@ import Foundation
             var candidateGeneration: String?
             do {
                 let zone = try await provider.verify(account: reservation.account, zone: reservation.zone)
+                try checkConsent(consent, instance)
                 if var pending = try StableRotation.load(from: directory) {
                     try await reconcileRotation(&pending, in: directory, manager: manager)
                     try await pending.finish(in: directory, provider: provider)
+                    try checkConsent(consent, instance)
                     self.reservation = pending.retained
                     rotationPending = false
                     return
@@ -147,13 +207,15 @@ import Foundation
                 rotationPending = true
                 let ca = directory.appendingPathComponent("origin-ca.pem")
                 try await provider.setRoutes([reservation, replacement], ca: ca)
+                try checkConsent(consent, instance)
                 journal.replacement = try await provider.addDNS(replacement)
                 try journal.save(in: directory)
-                try Task.checkCancellation()
+                try checkConsent(consent, instance)
                 if let liveChild {
                     let identity = try SharingIdentity.loadOrCreate(dataPath: manager.settings.dataPath, scratch: directory)
                     let prepared = try await manager.sharingCommand("prepare", mode: .stable,
                         parameters: ["cert": identity.certificate, "key": identity.privateKey])
+                    try checkConsent(consent, instance)
                     candidateGeneration = prepared.generation
                     guard let generation = candidateGeneration, prepared.ingressUrl == reservation.ingress,
                           let fingerprint = prepared.fingerprint256, identity.matches(fingerprint: fingerprint) else {
@@ -161,6 +223,7 @@ import Foundation
                     }
                     let staged = try await manager.sharingCommand("stage",
                         parameters: ["generation": generation, "origin": replacement.origin])
+                    try checkConsent(consent, instance)
                     let origin = try PublicSharingProof.origin(replacement.origin, mode: .stable)
                     let verified = try await manager.verifySharingCandidate(
                         origin: origin, mode: .stable, generation: generation, staged: staged,
@@ -175,7 +238,8 @@ import Foundation
                             journal.intent = nil
                             try journal.save(in: directory)
                         }
-                    ) { self.attempt == current && self.child === liveChild && liveChild.isRunning }
+                    ) { self.policy.enabled && self.policy.epoch == consent && self.attempt == current && self.child === liveChild && liveChild.isRunning }
+                    try checkConsent(consent, instance)
                     journal.committed = true
                     try journal.save(in: directory)
                     activeGeneration = generation
@@ -188,7 +252,7 @@ import Foundation
                 try await journal.finish(in: directory, provider: provider)
                 rotationPending = false
             } catch {
-                guard attempt == current else { return }
+                guard policy.enabled, policy.epoch == consent, attempt == current else { return }
                 if rotationPending, var pending = try? StableRotation.load(from: directory) {
                     do {
                         try await reconcileRotation(&pending, in: directory, manager: manager)
@@ -227,17 +291,20 @@ import Foundation
 
     func start() {
         guard canStart else { return }
-        begin(zone: nil, provider: nil)
+        begin(zone: nil, provider: nil, explicit: true)
     }
 
     func provision(_ zone: CloudflareProvider.Zone, provider: CloudflareProvider) {
-        guard !ownerRetiring, mode == .stable, reservation == nil, !canStop,
+        guard policy.allowsActivation, recovery == nil, !ownerRetiring, mode == .stable, reservation == nil, !canStop,
               manager?.publicSharingIPC.capability?.modes.contains(.stable) == true else { return }
-        begin(zone: zone, provider: provider)
+        begin(zone: zone, provider: provider, explicit: false)
     }
 
-    private func begin(zone: CloudflareProvider.Zone?, provider: CloudflareProvider?) {
+    private func begin(zone: CloudflareProvider.Zone?, provider: CloudflareProvider?, explicit: Bool) {
         guard let manager, let directory else { return }
+        let consent = policy.epoch
+        let instance = manager.publicSharingIPC.capability?.instance
+        let provider = provider?.fenced { try self.checkConsent(consent, instance) }
         let selected = mode
         let current = UUID()
         attempt = current
@@ -249,7 +316,7 @@ import Foundation
             let helperRoot = URL(fileURLWithPath: manager.settings.statePath).appendingPathComponent("cloudflared")
             let run = helperRoot.appendingPathComponent(UUID().uuidString)
             defer {
-                if child == nil { try? FileManager.default.removeItem(at: run) }
+                // Keep launch intent until shutdown has established both exits.
                 if attempt == current { busy = false; operation = nil }
             }
             do {
@@ -268,12 +335,15 @@ import Foundation
                 } else {
                     helper = nil
                 }
-                try Task.checkCancellation()
+                try checkConsent(consent, instance)
+                guard let instance else { throw PublicSharingIPCError.unavailable }
+                try policy.protectIngress(instance: instance, owner: manager.sharingCoreIdentity)
                 let identity = try loadIdentity(manager.settings.dataPath, run)
                 let ca = directory.appendingPathComponent("origin-ca.pem")
                 try identity.certificate.write(to: ca, atomically: true, encoding: .utf8)
                 let prepared = try await manager.sharingCommand("prepare", mode: selected,
                     parameters: ["cert": identity.certificate, "key": identity.privateKey])
+                try checkConsent(consent, instance)
                 guard let generation = prepared.generation, let target = prepared.ingressUrl,
                       let ingress = URL(string: target), let port = ingress.port, (1...65535).contains(port),
                       target == "https://127.0.0.1:\(port)",
@@ -292,13 +362,15 @@ import Foundation
                         }
                         try provision.save(in: directory)
                         let (saved, connector) = try await provider.reserve(provision, ca: ca)
-                        try Task.checkCancellation()
+                        try checkConsent(consent, instance)
                         try saveConnector(connector, credentialService)
                         try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
                         reservation = saved
                         try? StableProvision.finish(in: directory)
                         let off = try await manager.sharingCommand("stop")
-                        guard off.state == "off" else { throw PublicSharingIPCError.rejected }
+                        try checkConsent(consent, instance)
+                        guard off.state == "off", off.urls == nil else { throw PublicSharingIPCError.rejected }
+                        policy.shutdownFinished(true)
                         status = "Ready to start"
                         return
                     }
@@ -309,9 +381,10 @@ import Foundation
                     token = connector
                     stableOrigin = try PublicSharingProof.origin(reservation.origin, mode: .stable)
                 }
-                try Task.checkCancellation()
+                try checkConsent(consent, instance)
                 guard let helper else { throw PublicSharingIPCError.interrupted }
                 status = "Starting link…"
+                try policy.recordLaunch(run)
                 let owned = try CloudflaredConnector(helper: helper, directory: run, ingress: ingress, ca: ca, token: token)
                 attach(owned)
                 status = "Waiting for public address…"
@@ -334,14 +407,17 @@ import Foundation
                     try used.sorted().joined(separator: "\n").write(to: history, atomically: true, encoding: .utf8)
                 }
                 let staged = try await manager.sharingCommand("stage", parameters: ["generation": generation, "origin": origin.absoluteString])
+                try checkConsent(consent, instance)
                 status = "Checking public access…"
                 let verified = try await manager.verifySharingCandidate(origin: origin, mode: selected, generation: generation, staged: staged) {
-                    self.attempt == current && self.child === owned && owned.isRunning && !owned.invalidAnnouncement
+                    self.policy.enabled && self.policy.epoch == consent && self.attempt == current && self.child === owned && owned.isRunning && !owned.invalidAnnouncement
                 }
+                try checkConsent(consent, instance)
                 guard attempt == current, !Task.isCancelled else { return }
                 activeGeneration = generation
                 urls = verified
                 status = "Online"
+                if explicit { policy.verifiedStart(epoch: consent) }
                 monitor(owned: owned, origin: origin, mode: selected, generation: generation, attempt: current)
             } catch {
                 guard attempt == current else { return }
@@ -363,7 +439,7 @@ import Foundation
             guard let self, let owned, let manager else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(12)) } catch { return }
-                guard self.attempt == current, child === owned, owned.isRunning else { return }
+                guard policy.enabled, self.attempt == current, child === owned, owned.isRunning else { return }
                 do {
                     if owned.invalidAnnouncement { throw PublicSharingProofError.invalidOrigin }
                     try await PublicSharingProof.verifyDiscovery(origin: origin)
@@ -411,33 +487,56 @@ import Foundation
     }
 
     @discardableResult func stop() async -> Bool {
-        guard !ownerRetiring, let manager else { return false }
+        guard let manager else { return false }
         let stopped = UUID()
         attempt = stopped
-        let pending = operation
-        pending?.cancel()
-        health?.cancel()
-        health = nil
-        operation = nil
-        urls = nil
-        activeGeneration = nil
-        status = "Stopping…"
-        busy = true
-        let off = try? await manager.sharingCommand("stop")
-        let acknowledged = off?.state == "off"
-        guard attempt == stopped else { return false }
-        if acknowledged {
-            let exited = await child?.waitForExit() ?? true
-            guard attempt == stopped else { return false }
-            if exited { child = nil }
-            unconfirmedRetirement = !exited
-        } else {
-            unconfirmedRetirement = true
+        operation?.cancel(); operation = nil
+        health?.cancel(); health = nil
+        policy.invalidateVerifiedStart()
+        urls = nil; activeGeneration = nil; status = "Stopping…"; busy = true
+        child?.onExit = nil
+        child?.close()
+        let expected = policy.record.ingressInstance
+        let owner = policy.record.ingressOwner
+        let currentInstance = manager.publicSharingIPC.capability?.instance
+        async let reply = try? manager.sharingCommand("stop")
+        let liveExit = await child?.waitForExit() ?? true
+        var connectorsExited = liveExit
+        let helperRoot = URL(fileURLWithPath: manager.settings.statePath).appendingPathComponent("cloudflared")
+        var runs = Set(policy.record.launches)
+        if legacyRecoveryRequested, let children = try? FileManager.default.contentsOfDirectory(at: helperRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for run in children where (try? run.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                // Ignore the installed binary/cache, which are not per-run directories.
+                if FileManager.default.fileExists(atPath: run.appendingPathComponent("config.yml").path) ||
+                   FileManager.default.fileExists(atPath: ConnectorOwnership.file(run).path) { runs.insert(run.path) }
+            }
         }
-        _ = await pending?.value
+        for path in runs {
+            let run = URL(fileURLWithPath: path)
+            if !FileManager.default.fileExists(atPath: ConnectorOwnership.file(run).path) {
+                // Legacy launch: recover by the exact installation run path, then
+                // persist creation identities before signalling either process.
+                do { try ConnectorOwnership().save(run) } catch { connectorsExited = false; continue }
+            }
+            if !(await ConnectorOwnership.recover(run)) { connectorsExited = false }
+        }
+        let off = await reply
+        let acknowledged = !policy.record.ingressUnresolved && off?.state == "off" && off?.urls == nil && currentInstance != nil &&
+            manager.publicSharingIPC.capability?.instance == currentInstance &&
+            (expected.map { currentInstance == $0 } ??
+             owner.map { manager.sharingCoreIdentity == $0 } ?? true)
+        let noIngressLaunched = expected == nil && owner == nil && !policy.record.ingressUnresolved
+        let ingressRetired = acknowledged || owner?.exited == true || noIngressLaunched
         guard attempt == stopped else { return false }
+        if connectorsExited {
+            legacyRecoveryRequested = false
+            child = nil
+            for path in runs { try? FileManager.default.removeItem(atPath: path) }
+        }
+        unconfirmedRetirement = !ingressRetired || !connectorsExited
         busy = false
         status = unconfirmedRetirement ? "Stop could not be confirmed" : "Off"
+        policy.shutdownFinished(!unconfirmedRetirement)
         return !unconfirmedRetirement
     }
 
@@ -459,37 +558,21 @@ import Foundation
     }
 
     func ownerLost() {
-        guard !ownerRetiring else { return }
-        attempt = UUID()
-        let pending = operation
-        pending?.cancel()
-        operation = nil
-        health?.cancel()
-        health = nil
-        urls = nil
-        activeGeneration = nil
-        unconfirmedRetirement = false
-        guard child != nil || pending != nil else {
-            busy = false
-            status = "Off"
-            return
-        }
-        ownerRetiring = true
-        busy = true
-        status = "Stopping…"
-        let retiring = child
-        retiring?.close()
-        Task { [weak self] in
-            _ = await pending?.value
-            while retiring?.isRunning == true {
-                try? await Task.sleep(for: .milliseconds(100))
+        attempt = UUID(); operation?.cancel(); health?.cancel(); health = nil
+        urls = nil; activeGeneration = nil
+        child?.close()
+        if policy.record.ingressInstance != nil || child != nil {
+            policy.shutdownStarted()
+            guard recovery == nil else { return }
+            ownerRetiring = true
+            recovery = Task { [weak self] in
+                guard let self else { return }
+                let confirmed = await self.stop()
+                if self.policy.stopping { self.policy.shutdownFinished(confirmed) }
+                self.ownerRetiring = false
+                self.recovery = nil
+                self.updateReadiness()
             }
-            guard let self else { return }
-            self.child = nil
-            self.ownerRetiring = false
-            self.busy = false
-            self.status = "Off"
-            self.updateReadiness()
         }
     }
 }

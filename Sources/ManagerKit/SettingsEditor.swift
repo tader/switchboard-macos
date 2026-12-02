@@ -4,7 +4,14 @@ import Foundation
 /// A window-independent draft. Hiding Settings and background status refreshes preserve edits.
 @MainActor public final class SettingsEditor: ObservableObject {
     public enum Pane: String, CaseIterable { case general = "General", advanced = "Advanced", sharing = "Public Sharing" }
-    @Published public var pane = Pane.general
+    @Published public var pane = Pane.general {
+        didSet { if pane == .sharing && !sharingAllowed { pane = .advanced; experimentalOpenRequested += 1 } }
+    }
+    @Published var experimentalOpenRequested = 0
+    @Published var sharingAllowed = false {
+        didSet { if !sharingAllowed && pane == .sharing { pane = .advanced; experimentalOpenRequested += 1 } }
+    }
+    var visiblePanes: [Pane] { Pane.allCases.filter { $0 != .sharing || sharingAllowed } }
     @Published public var draft: Settings
     @Published public var portText: String
     @Published public var copyFolders = false
