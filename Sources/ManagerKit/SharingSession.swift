@@ -314,7 +314,7 @@ import Foundation
                 status = "Starting link…"
                 let owned = try CloudflaredConnector(helper: helper, directory: run, ingress: ingress, ca: ca, token: token)
                 attach(owned)
-                status = "Checking public access…"
+                status = "Waiting for public address…"
                 var origin = stableOrigin
                 for _ in 0..<150 {
                     if origin != nil || !owned.isRunning || owned.invalidAnnouncement { break }
@@ -334,6 +334,7 @@ import Foundation
                     try used.sorted().joined(separator: "\n").write(to: history, atomically: true, encoding: .utf8)
                 }
                 let staged = try await manager.sharingCommand("stage", parameters: ["generation": generation, "origin": origin.absoluteString])
+                status = "Checking public access…"
                 let verified = try await manager.verifySharingCandidate(origin: origin, mode: selected, generation: generation, staged: staged) {
                     self.attempt == current && self.child === owned && owned.isRunning && !owned.invalidAnnouncement
                 }
@@ -347,7 +348,8 @@ import Foundation
                 operation = nil
                 let message = (error as? PublicSharingIPCError) == .stableEndpointRecoveryRequired
                     ? "Stable Link needs local recovery of its saved endpoint or certificate before it can start."
-                    : (error as? ManagerError)?.localizedDescription ?? "Public access could not be verified. Try again."
+                    : PublicSharingProof.failureMessage(for: error)
+                        ?? (error as? ManagerError)?.localizedDescription ?? "Public access could not be verified. Try again."
                 _ = await stop()
                 failure = message
             }

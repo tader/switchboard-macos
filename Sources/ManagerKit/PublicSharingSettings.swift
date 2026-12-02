@@ -87,9 +87,13 @@ struct PublicSharingSettings: View {
                     .accessibilityIdentifier("public-sharing-stop")
                     .disabled(!session.canStop || session.status == "Stopping…")
             }
+            if session.status == "Checking public access…" {
+                Text("Reaching the public address can take up to 45 seconds. Checking API settings and stopping the helper can add time. Stop cancels the check.")
+                    .font(.callout)
+            }
             if let failure = session.failure {
                 Label(failure, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
             }
             Toggle("Start this mode automatically when Switchboard is ready", isOn: Binding(
                 get: { session.autostart(mode) }, set: { session.setAutostart($0, for: mode) }
