@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.8.0...switchboard-macos-v0.8.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* explain Instant Link verification delays and DNS failures (TDR-75) ([d3a61b4](https://github.com/tader/switchboard-macos/commit/d3a61b48463b216297cfa2a8f5d04ecf03551f71))
+
 ## [0.8.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.7.0...switchboard-macos-v0.8.0) (2026-12-01)
 
 
