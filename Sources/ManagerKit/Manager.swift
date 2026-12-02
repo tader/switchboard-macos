@@ -560,7 +560,7 @@ import LocalAuthentication
     var sharingProof: (URL, String, String, Date) async throws -> Void = {
         try await PublicSharingProof.verify(origin: $0, probe: $1, expected: $2, expiresAt: $3)
     }
-    var sharingDiscovery: (URL) async throws -> Void = PublicSharingProof.verifyDiscovery
+    var sharingDiscovery: (URL) async throws -> Void = { try await PublicSharingProof.verifyDiscovery(origin: $0) }
 
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
                                 staged: PublicSharingReply, revokeOnFailure: Bool = true,

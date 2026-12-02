@@ -43,9 +43,12 @@ color so the longer recovery guidance remains readable.
 
 Verification on Apple Silicon, macOS 27.2, Swift 6.4.2:
 
-- 17 focused native tests passed: actual default proof budget, failed DNS and
+- 18 distinct focused native tests passed across the initial and final runs:
+  actual default proof budget, failed DNS and
   retry with a fresh hostname, delayed correct proof, incorrect proof, no response,
   cancellation, priority Stop, IPC fencing, retained owner and Stable lifecycle.
+  The final run passed 17 tests, excluding only the already verified 45-second
+  budget test and adding native discovery success and mismatched-origin coverage.
 - The native request with no response expires in 1.2 seconds with a shortened
   proof lifetime. The full controller resolves the same scenario to Off with
   timeout feedback in 2.6 seconds with that shortened lifetime.
@@ -57,7 +60,8 @@ Verification on Apple Silicon, macOS 27.2, Swift 6.4.2:
   Node 26.8.1. No core changes were needed.
 - Rendered checking and DNS-error states at 460 and 560 points in light and dark
   appearances; inspected the narrow layouts. Final feedback-only rerun covers
-  the revised copy and warning contrast.
+  the revised copy and warning contrast. Sampled sRGB text/background contrast
+  is 12.45:1 in the light warning and 11.6:1 in the dark checking guidance.
 
 Coverage limits: the helper and IPC peer are disposable local fixtures. Native
 URLSession networking and cancellation are exercised with URLProtocol responses;

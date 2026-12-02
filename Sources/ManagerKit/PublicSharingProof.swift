@@ -71,15 +71,15 @@ struct PublicSharingProof {
         }
     }
 
-    static func verifyDiscovery(origin: URL) async throws {
+    static func verifyDiscovery(origin: URL, configuration: URLSessionConfiguration = .ephemeral) async throws {
         struct AuthorizationServer: Decodable { let issuer: String }
         struct ProtectedResource: Decodable { let resource: String; let authorization_servers: [String] }
 
         let issuer = origin.absoluteString
         let authorizationURL = origin.appending(path: ".well-known/oauth-authorization-server")
         let resourceURL = origin.appending(path: ".well-known/oauth-protected-resource/mcp")
-        async let authorization = get(authorizationURL, timeout: 8, limit: 32_768)
-        async let resource = get(resourceURL, timeout: 8, limit: 32_768)
+        async let authorization = get(authorizationURL, timeout: 8, limit: 32_768, configuration: configuration)
+        async let resource = get(resourceURL, timeout: 8, limit: 32_768, configuration: configuration)
         let decoder = JSONDecoder()
         let server = try await decoder.decode(AuthorizationServer.self, from: authorization)
         let metadata = try await decoder.decode(ProtectedResource.self, from: resource)

@@ -10,7 +10,8 @@ private final class ProofURLProtocol: URLProtocol, @unchecked Sendable {
     private var work: Task<Void, Never>?
 
     override class func canInit(with request: URLRequest) -> Bool {
-        ["fixture.trycloudflare.com", "retry.trycloudflare.com"].contains(request.url?.host ?? "")
+        ["fixture.trycloudflare.com", "retry.trycloudflare.com", "wrong-discovery.trycloudflare.com"]
+            .contains(request.url?.host ?? "")
     }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -27,7 +28,15 @@ private final class ProofURLProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
                 return
             }
-            let body = scenario == "mismatch" ? "wrong" : "fixture-proof"
+            let body: String
+            let issuer = request.url?.host == "wrong-discovery.trycloudflare.com"
+                ? "https://wrong.example.com" : "https://" + request.url!.host!
+            switch request.url?.path {
+            case "/.well-known/oauth-authorization-server": body = "{\"issuer\":\"\(issuer)\"}"
+            case "/.well-known/oauth-protected-resource/mcp":
+                body = "{\"resource\":\"\(issuer)/mcp\",\"authorization_servers\":[\"\(issuer)\"]}"
+            default: body = scenario == "mismatch" ? "wrong" : "fixture-proof"
+            }
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
                 httpVersion: "HTTP/1.1", headerFields: ["Content-Length": String(body.utf8.count)])!,
                 cacheStoragePolicy: .notAllowed)
@@ -70,6 +79,18 @@ final class PublicSharingProofTests: XCTestCase {
             try await Self.verify("mismatch")
             XCTFail("Wrong response verified a public URL")
         } catch PublicSharingProofError.unexpectedResponse {}
+    }
+
+    func testNativeDiscoveryRequiresTheVerifiedOrigin() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProofURLProtocol.self]
+        try await PublicSharingProof.verifyDiscovery(origin: URL(string: "https://fixture.trycloudflare.com")!,
+                                                     configuration: configuration)
+        do {
+            try await PublicSharingProof.verifyDiscovery(origin: URL(string: "https://wrong-discovery.trycloudflare.com")!,
+                                                         configuration: configuration)
+            XCTFail("Mismatched discovery verified a public URL")
+        } catch PublicSharingProofError.discoveryMismatch {}
     }
 
     func testMissingResponseRespectsRemainingProofDeadline() async throws {
@@ -134,7 +155,11 @@ final class PublicSharingProofTests: XCTestCase {
             try await PublicSharingProof.verify(origin: origin, probe: probe, expected: expected,
                                                  expiresAt: expiry, configuration: config)
         }
-        manager.sharingDiscovery = { _ in }
+        manager.sharingDiscovery = { origin in
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [ProofURLProtocol.self]
+            try await PublicSharingProof.verifyDiscovery(origin: origin, configuration: config)
+        }
         manager.accountCommandWriter = { [weak self] command in
             guard let self, let payload = command["payload"] as? [String: Any],
                   let id = command["requestId"] as? String,
