@@ -121,7 +121,7 @@ final class StableRotationFocusTests: XCTestCase {
         try XCTSkipUnless(app.isActive && window.isKeyWindow,
                           "Session blocker: the fixture app did not activate and obtain a key window. Unlock the macOS session and rerun.")
 
-        let triggerName = "Regenerate Stable Link"
+        let triggerName = "Regenerate Custom Domain Link"
         for openingKey in [nil, (" ", UInt16(49)), ("\r", UInt16(36))] {
             if let openingKey {
                 for _ in 0..<12 {

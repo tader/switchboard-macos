@@ -40,18 +40,24 @@ struct PublicSharingSettings: View {
                 switchPrompt = value != mode
             })) {
                 Text("Instant Link").tag(PublicSharingMode.instant)
-                Text("Stable Link").tag(PublicSharingMode.stable)
+                Text("Custom Domain Link").tag(PublicSharingMode.stable)
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("public-sharing-mode")
             if mode == .instant {
                 Text("Start in seconds without a Cloudflare account. Every fresh tunnel gets a new URL, including after stopping or rebooting.")
             } else {
-                Text("Use your Cloudflare account and a Cloudflare-managed domain. Your hostname stays the same when you restart.")
+                Text("""
+                    Use a Cloudflare account with permission to manage tunnels in that account and DNS for your domain on Cloudflare. \
+                    Switchboard assigns an address on that domain. \
+                    It stays reserved when you stop sharing or restart your computer and works while sharing is online. \
+                    When Regenerate replaces the address, the previous address stops serving Switchboard.
+                    """)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let saved = session.reservation {
                     Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
                         .textSelection(.enabled)
-                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link",
+                    Button(session.stableCleanupPending ? "Finish Custom Domain Link cleanup" : "Regenerate Custom Domain Link",
                            action: showStableRotation)
                     .focusable()
                     .focused($rotationTriggerFocused)
@@ -65,7 +71,7 @@ struct PublicSharingSettings: View {
                         rotationTriggerFocused = session.canRotateStable
                     }) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link")
+                            Text(session.stableCleanupPending ? "Finish Custom Domain Link cleanup" : "Regenerate Custom Domain Link")
                                 .font(.headline)
                             if !session.stableCleanupPending {
                                 Text("Switchboard reserves a replacement hostname and retires the old route. Update any bookmarks or clients that use the old hostname.")
@@ -116,7 +122,7 @@ struct PublicSharingSettings: View {
             if let urls = session.urls {
                 endpoint("Web UI", urls.web)
                 endpoint("API base", urls.api)
-                if mode == .instant { Text("For live event streams, use Stable Link.").font(.callout) }
+                if mode == .instant { Text("For live event streams, use Custom Domain Link.").font(.callout) }
                 endpoint("MCP endpoint", urls.mcp)
                 if mode == .instant {
                     Button("Regenerate Instant Link") { regeneratePrompt = true }
@@ -179,7 +185,7 @@ struct PublicSharingSettings: View {
                 }
             }
             .disabled(verifying || session.busy || token.isEmpty)
-            .confirmationDialog("Create a Stable Link?", isPresented: Binding(
+            .confirmationDialog("Create a Custom Domain Link?", isPresented: Binding(
                 get: { plan != nil }, set: { if !$0 { plan = nil } }
             ), presenting: plan) { plan in
                 Button("Confirm domain") {

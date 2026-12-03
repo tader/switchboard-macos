@@ -79,7 +79,7 @@ import Foundation
         let results: [Tunnel] = try await request("GET", tunnels + "?name=\(provision.name)&is_deleted=false")
         let matches = results.filter { $0.name == provision.name }
         guard matches.count <= 1 else {
-            throw ManagerError.invalid("Cloudflare returned multiple tunnels for the pending Stable Link.")
+            throw ManagerError.invalid("Cloudflare returned multiple tunnels for the pending Custom Domain Link.")
         }
         let tunnel: Tunnel
         if let existing = matches.first {
@@ -112,7 +112,7 @@ import Foundation
 
     func replacement(for old: Reservation, zone: Zone) throws -> Reservation {
         guard old.valid, old.zone == zone.id, old.account == zone.account else {
-            throw ManagerError.invalid("Use the Cloudflare account and zone that own this Stable Link.")
+            throw ManagerError.invalid("Use the Cloudflare account and zone that own this Custom Domain Link.")
         }
         let label = "switchboard-" + UUID().uuidString.lowercased().prefix(12)
         let origin = try PublicSharingProof.origin("https://" + label + "." + zone.domain, mode: .stable)
@@ -142,11 +142,11 @@ import Foundation
         let host = try PublicSharingProof.origin(route.origin, mode: .stable).host!
         let records: [DNSRecord] = try await request("GET", "zones/\(route.zone)/dns_records?name=\(host)&type=CNAME")
         let sameHost = records.filter { $0.name == host }
-        guard sameHost.count <= 1 else { throw ManagerError.invalid("The Stable Link DNS record is ambiguous.") }
+        guard sameHost.count <= 1 else { throw ManagerError.invalid("The Custom Domain Link DNS record is ambiguous.") }
         guard let record = sameHost.first else { return nil }
         guard record.type == "CNAME", record.content == route.tunnel + ".cfargotunnel.com",
               Self.identifier(record.id), route.dnsRecord.isEmpty || route.dnsRecord == record.id else {
-            throw ManagerError.invalid("The Stable Link DNS record has changed. Check it in Cloudflare.")
+            throw ManagerError.invalid("The Custom Domain Link DNS record has changed. Check it in Cloudflare.")
         }
         return record
     }
