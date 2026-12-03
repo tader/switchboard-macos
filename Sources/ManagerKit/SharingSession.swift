@@ -9,9 +9,9 @@ import Foundation
     @Published private(set) var busy = false
     @Published private(set) var failure: String?
     @Published private(set) var reservation: CloudflareProvider.Reservation?
-    var loadIdentity = SharingIdentity.loadOrCreate
-    var saveConnector: (String, String) throws -> Void = { try GitHubToken.save($0, service: $1) }
-    var readConnector: (String) throws -> String? = { try GitHubToken.read(service: $0) }
+    var loadIdentity: @Sendable (String, URL) throws -> SharingIdentity = { try SharingIdentity.loadOrCreate(dataPath: $0, scratch: $1) }
+    var saveConnector: @Sendable (String, String) throws -> Void = { try GitHubToken.save($0, service: $1) }
+    var readConnector: @Sendable (String) throws -> String? = { try GitHubToken.read(service: $0) }
     var installHelper: @Sendable (URL) async throws -> URL = { try await CloudflaredInstaller.install(in: $0) }
     private weak var manager: Manager?
     private var child: CloudflaredConnector?
@@ -211,8 +211,16 @@ import Foundation
                 journal.replacement = try await provider.addDNS(replacement)
                 try journal.save(in: directory)
                 try checkConsent(consent, instance)
+                if liveChild != nil {
+                    // Probe a fresh hostname only after it resolves, before the proof clock starts.
+                    try await manager.sharingPublication(try PublicSharingProof.origin(replacement.origin, mode: .stable),
+                                                         Date().addingTimeInterval(60))
+                    try checkConsent(consent, instance)
+                }
                 if let liveChild {
-                    let identity = try SharingIdentity.loadOrCreate(dataPath: manager.settings.dataPath, scratch: directory)
+                    let dataPath = manager.settings.dataPath
+                    let identity = try await Task.detached { try SharingIdentity.loadOrCreate(dataPath: dataPath, scratch: directory) }.value
+                    try checkConsent(consent, instance)
                     let prepared = try await manager.sharingCommand("prepare", mode: .stable,
                         parameters: ["cert": identity.certificate, "key": identity.privateKey])
                     try checkConsent(consent, instance)
@@ -338,7 +346,17 @@ import Foundation
                 try checkConsent(consent, instance)
                 guard let instance else { throw PublicSharingIPCError.unavailable }
                 try policy.protectIngress(instance: instance, owner: manager.sharingCoreIdentity)
-                let identity = try loadIdentity(manager.settings.dataPath, run)
+                if selected == .stable, zone == nil, let reservation {
+                    // A Stable hostname can be seconds old after setup; probe only once it resolves.
+                    status = "Waiting for public DNS…"
+                    try await manager.sharingPublication(try PublicSharingProof.origin(reservation.origin, mode: .stable),
+                                                         Date().addingTimeInterval(60))
+                    try checkConsent(consent, instance)
+                }
+                // Keychain may wait on an access prompt; keep the main actor free for status updates.
+                let load = loadIdentity, dataPath = manager.settings.dataPath
+                let identity = try await Task.detached { try load(dataPath, run) }.value
+                try checkConsent(consent, instance)
                 let ca = directory.appendingPathComponent("origin-ca.pem")
                 try identity.certificate.write(to: ca, atomically: true, encoding: .utf8)
                 let prepared = try await manager.sharingCommand("prepare", mode: selected,
@@ -363,7 +381,8 @@ import Foundation
                         try provision.save(in: directory)
                         let (saved, connector) = try await provider.reserve(provision, ca: ca)
                         try checkConsent(consent, instance)
-                        try saveConnector(connector, credentialService)
+                        let save = saveConnector, service = credentialService
+                        try await Task.detached { try save(connector, service) }.value
                         try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
                         reservation = saved
                         try? StableProvision.finish(in: directory)
@@ -374,8 +393,10 @@ import Foundation
                         status = "Ready to start"
                         return
                     }
-                    guard let reservation, reservation.ingress == target,
-                          let connector = try readConnector(credentialService) else {
+                    let read = readConnector, service = credentialService
+                    let saved = try await Task.detached { try read(service) }.value
+                    try checkConsent(consent, instance)
+                    guard let reservation, reservation.ingress == target, let connector = saved else {
                         throw ManagerError.invalid("Stable Link needs its saved endpoint and connector credential. Check local recovery.")
                     }
                     token = connector
@@ -405,6 +426,14 @@ import Foundation
                         throw ManagerError.invalid("Cloudflare reused a retired Instant Link address.")
                     }
                     try used.sorted().joined(separator: "\n").write(to: history, atomically: true, encoding: .utf8)
+                    // The prepared generation expires; leave time to stage before it does.
+                    status = "Waiting for public DNS…"
+                    let expiry = prepared.expiresAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date().addingTimeInterval(60)
+                    try await manager.sharingPublication(origin, expiry.addingTimeInterval(-10))
+                    try checkConsent(consent, instance)
+                    guard owned.isRunning, !owned.invalidAnnouncement else {
+                        throw ManagerError.invalid("The Cloudflare helper stopped before its address was published.")
+                    }
                 }
                 let staged = try await manager.sharingCommand("stage", parameters: ["generation": generation, "origin": origin.absoluteString])
                 try checkConsent(consent, instance)

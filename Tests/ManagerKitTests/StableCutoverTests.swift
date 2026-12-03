@@ -33,6 +33,7 @@ final class StableCutoverTests: XCTestCase {
         manager.experimentalPolicy.setEnabled(true)
         manager.sharingProof = { _, _, _, _ in }
         manager.sharingDiscovery = { _ in throw PublicSharingProofError.discoveryMismatch }
+        manager.sharingPublication = { _, _ in }
         var operations: [String] = []
         manager.accountCommandWriter = { [weak manager] command in
             guard let request = command["requestId"] as? String,

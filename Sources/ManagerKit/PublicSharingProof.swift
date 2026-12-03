@@ -89,6 +89,37 @@ struct PublicSharingProof {
         }
     }
 
+    /// Waits until Cloudflare's own resolver answers for a fresh Instant Link host.
+    /// Probing earlier makes the system resolver cache NXDOMAIN for over a minute,
+    /// which outlasts the verification deadline. If DoH itself is unreachable,
+    /// returns at once and lets normal verification report the failure.
+    static func awaitPublication(origin: URL, timeout: TimeInterval = 60,
+                                 configuration: URLSessionConfiguration = .ephemeral) async throws {
+        struct Reply: Decodable { struct Answer: Decodable { let type: Int }; let Status: Int; let Answer: [Answer]? }
+        guard let host = origin.host,
+              var components = URLComponents(string: "https://cloudflare-dns.com/dns-query") else { return }
+        components.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
+        guard let url = components.url else { return }
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            try Task.checkCancellation()
+            guard let (body, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let reply = try? JSONDecoder().decode(Reply.self, from: body) else { return }
+            if reply.Status == 0, reply.Answer?.contains(where: { $0.type == 1 }) == true { return }
+            try await Task.sleep(for: .seconds(1))
+        }
+    }
+
     private static func get(_ url: URL, timeout: TimeInterval, limit: Int,
                             configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
         guard timeout > 0 else { throw PublicSharingProofError.invalidChallenge }
