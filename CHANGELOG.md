@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.0...switchboard-macos-v0.9.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* make Instant and Stable Links reach Online ([f299df6](https://github.com/tader/switchboard-macos/commit/f299df6cdce5db869be6b29be333faddf105dac0))
+* make Instant and Stable Links reach Online ([dd6cff5](https://github.com/tader/switchboard-macos/commit/dd6cff517d586797c71b4ddf7c2c83fbe2455a89))
+
 ## [0.9.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.8.1...switchboard-macos-v0.9.0) (2026-12-02)
 
 
