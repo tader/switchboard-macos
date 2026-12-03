@@ -31,12 +31,14 @@ final class StableSetupLifecycleTests: XCTestCase {
                             "\n-----END CERTIFICATE-----", privateKey: "fixture")
         }
         let fingerprint = SHA256.hash(data: certificate).map { String(format: "%02X", $0) }.joined(separator: ":")
-        var savedToken: String?
-        session.saveConnector = { value, _ in savedToken = value }
-        session.readConnector = { _ in savedToken }
+        final class TokenBox: @unchecked Sendable { var value: String? }
+        let savedToken = TokenBox()
+        session.saveConnector = { value, _ in savedToken.value = value }
+        session.readConnector = { _ in savedToken.value }
         session.installHelper = { _ in helper }
         manager.sharingProof = { _, _, _, _ in }
         manager.sharingDiscovery = { _ in }
+        manager.sharingPublication = { _, _ in }
 
         var calls: [String] = []
         manager.accountCommandWriter = { [weak manager] command in
