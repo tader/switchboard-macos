@@ -140,11 +140,11 @@ import Foundation
                 if let rotation = try StableRotation.load(from: directory) {
                     rotationPending = true
                     reservation = rotation.retained
-                    failure = "Finish the pending Stable Link cleanup with your Cloudflare API token."
+                    failure = "Finish the pending Custom Domain Link cleanup with your Cloudflare API token."
                 }
             } catch {
                 rotationPending = true
-                failure = "The Stable Link rotation journal needs local recovery."
+                failure = "The Custom Domain Link rotation journal needs local recovery."
             }
         }
         if policy.automaticEligible, autostart(mode), canStart { begin(zone: nil, provider: nil, explicit: false) }
@@ -219,7 +219,7 @@ import Foundation
                     candidateGeneration = prepared.generation
                     guard let generation = candidateGeneration, prepared.ingressUrl == reservation.ingress,
                           let fingerprint = prepared.fingerprint256, identity.matches(fingerprint: fingerprint) else {
-                        throw ManagerError.invalid("The replacement did not use the saved Stable endpoint.")
+                        throw ManagerError.invalid("The replacement did not use the saved Custom Domain Link endpoint.")
                     }
                     let staged = try await manager.sharingCommand("stage",
                         parameters: ["generation": generation, "origin": replacement.origin])
@@ -261,7 +261,7 @@ import Foundation
                             if pending.committed {
                                 urls = nil
                                 activeGeneration = nil
-                                status = "Stable Link needs recovery"
+                                status = "Custom Domain Link needs recovery"
                             } else if manager.publicSharingIPC.capability != nil {
                                 urls = previousURLs
                             }
@@ -272,9 +272,9 @@ import Foundation
                     } catch { }
                 }
                 if rotationPending {
-                    failure = "Stable Link change is incomplete. Use your Cloudflare API token to finish cleanup."
+                    failure = "Custom Domain Link change is incomplete. Use your Cloudflare API token to finish cleanup."
                 } else {
-                    failure = (error as? ManagerError)?.localizedDescription ?? "Stable Link could not be regenerated."
+                    failure = (error as? ManagerError)?.localizedDescription ?? "Custom Domain Link could not be regenerated."
                 }
             }
         }
@@ -358,7 +358,7 @@ import Foundation
                         status = "Reserving a Cloudflare hostname…"
                         let provision = try StableProvision.load(from: directory) ?? StableProvision(zone: zone, ingress: ingress)
                         guard provision.matches(zone: zone, ingress: ingress) else {
-                            throw ManagerError.invalid("Resume Stable Link setup with the original account, zone and local endpoint.")
+                            throw ManagerError.invalid("Resume Custom Domain Link setup with the original account, zone and local endpoint.")
                         }
                         try provision.save(in: directory)
                         let (saved, connector) = try await provider.reserve(provision, ca: ca)
@@ -376,7 +376,7 @@ import Foundation
                     }
                     guard let reservation, reservation.ingress == target,
                           let connector = try readConnector(credentialService) else {
-                        throw ManagerError.invalid("Stable Link needs its saved endpoint and connector credential. Check local recovery.")
+                        throw ManagerError.invalid("Custom Domain Link needs its saved endpoint and connector credential. Check local recovery.")
                     }
                     token = connector
                     stableOrigin = try PublicSharingProof.origin(reservation.origin, mode: .stable)
@@ -423,7 +423,7 @@ import Foundation
                 guard attempt == current else { return }
                 operation = nil
                 let message = (error as? PublicSharingIPCError) == .stableEndpointRecoveryRequired
-                    ? "Stable Link needs local recovery of its saved endpoint or certificate before it can start."
+                    ? "Custom Domain Link needs local recovery of its saved endpoint or certificate before it can start."
                     : PublicSharingProof.failureMessage(for: error)
                         ?? (error as? ManagerError)?.localizedDescription ?? "Public access could not be verified. Try again."
                 _ = await stop()
