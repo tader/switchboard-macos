@@ -134,7 +134,7 @@ final class PublicSharingProofTests: XCTestCase {
     private var generation = ""
     private var origin = "https://fixture.trycloudflare.com"
 
-    init() throws {
+    init(modes: [String] = ["instant"]) throws {
         manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
         manager.settings.dataPath = root.appendingPathComponent("data").path
         manager.settings.statePath = root.appendingPathComponent("state").path
@@ -190,7 +190,7 @@ final class PublicSharingProofTests: XCTestCase {
             "event": "status", "ready": true, "attention": 0, "lifecycle": "open",
             "sharingBridge": ["protocol": 2, "priorityStop": true],
             "sharing": ["protocol": 2, "priorityStop": true, "ingress": "loopback-tls",
-                        "proof": "manager-https-v2", "instance": "fixture", "modes": ["instant"]]
+                        "proof": "manager-https-v2", "instance": "fixture", "modes": modes]
         ]) + Data([10]))
     }
 
@@ -232,6 +232,28 @@ final class PublicSharingProofTests: XCTestCase {
 }
 
 final class InstantVerificationTests: XCTestCase {
+    @MainActor func testSwitchToStableSetupClearsPriorInstantProvisioningFailure() async throws {
+        let fixture = try InstantVerificationFixture(modes: ["instant", "stable"])
+        try fixture.setHelperRateLimited()
+        fixture.session.start()
+        try await fixture.waitUntil { !fixture.session.busy }
+        XCTAssertTrue(fixture.session.failure?.contains("Cloudflare is limiting") == true)
+
+        await fixture.session.select(.stable)
+        XCTAssertEqual(fixture.session.mode, .stable)
+        XCTAssertNil(fixture.session.failure)
+        XCTAssertNil(fixture.session.reservation)
+        XCTAssertNil(fixture.session.urls)
+        XCTAssertEqual(fixture.session.status, "Off")
+        XCTAssertFalse(fixture.session.canStart)
+        XCTAssertFalse(fixture.session.canStop)
+        XCTAssertTrue(fixture.manager.canOpenBrowser)
+        XCTAssertFalse(fixture.calls.contains("stage"))
+        XCTAssertFalse(fixture.calls.contains("commit"))
+        try await captureFeedback(fixture.session, name: "stable-setup-after-refusal", height: 600)
+        await fixture.cleanup()
+    }
+
     @MainActor func testProvisioningRateLimitPreservesLocalAccessAndManualRetry() async throws {
         let fixture = try InstantVerificationFixture()
         try fixture.setHelperRateLimited()
@@ -342,19 +364,19 @@ final class InstantVerificationTests: XCTestCase {
         await fixture.cleanup()
     }
 
-    @MainActor private func captureFeedback(_ session: SharingSession, name: String) async throws {
+    @MainActor private func captureFeedback(_ session: SharingSession, name: String, height: Int = 430) async throws {
         guard let output = ProcessInfo.processInfo.environment["SWITCHBOARD_UI_SNAPSHOT_DIR"] else { return }
         _ = NSApplication.shared
         let directory = URL(fileURLWithPath: output)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for dark in [false, true] {
             for width in [460, 560] {
-                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 430),
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                     styleMask: [.titled], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 let host = NSHostingView(rootView: PublicSharingSettings(session: session).padding(24)
-                    .frame(width: CGFloat(width), height: 430, alignment: .topLeading)
+                    .frame(width: CGFloat(width), height: CGFloat(height), alignment: .topLeading)
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.colorScheme, dark ? .dark : .light))
                 host.appearance = window.appearance

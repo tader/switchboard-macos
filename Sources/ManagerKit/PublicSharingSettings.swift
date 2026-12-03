@@ -161,6 +161,7 @@ struct PublicSharingSettings: View {
                 .accessibilityIdentifier("public-sharing-setup-token")
             Text("Use a token with Cloudflare Tunnel Edit for this account and DNS Edit for this zone.")
                 .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
             if let setupFailure { Text(setupFailure).foregroundStyle(.secondary) }
             Button(verifying ? "Checking domain…" : "Verify domain") {
                 verifying = true

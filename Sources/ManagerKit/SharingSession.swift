@@ -156,6 +156,7 @@ import Foundation
         if canStop, !(await stop()) { return }
         guard policy.enabled, policy.epoch == consent else { return }
         mode = destination
+        failure = nil
         UserDefaults.standard.set(mode.rawValue, forKey: preferencesKey + ":mode")
     }
 
