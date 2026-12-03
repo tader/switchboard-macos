@@ -205,6 +205,14 @@ final class PublicSharingProofTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
     }
 
+    func setHelperRateLimited() throws {
+        try """
+        #!/bin/bash
+        printf '%s' 'quick tunnel provisioning failed with status 429: synthetic refusal'
+        exit 1
+        """.write(to: root.appendingPathComponent("helper"), atomically: true, encoding: .utf8)
+    }
+
     func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<400 {
             if condition() { return }
@@ -224,6 +232,30 @@ final class PublicSharingProofTests: XCTestCase {
 }
 
 final class InstantVerificationTests: XCTestCase {
+    @MainActor func testProvisioningRateLimitPreservesLocalAccessAndManualRetry() async throws {
+        let fixture = try InstantVerificationFixture()
+        try fixture.setHelperRateLimited()
+        fixture.session.start()
+        try await fixture.waitUntil { !fixture.session.busy }
+        XCTAssertTrue(fixture.session.failure?.contains("Cloudflare is limiting") == true)
+        XCTAssertFalse(fixture.session.failure?.contains("DNS") == true)
+        XCTAssertEqual(fixture.session.status, "Off")
+        XCTAssertNil(fixture.session.urls)
+        XCTAssertTrue(fixture.session.canStart)
+        XCTAssertTrue(fixture.manager.canOpenBrowser)
+        XCTAssertFalse(fixture.calls.contains("stage"))
+        XCTAssertFalse(fixture.calls.contains("commit"))
+        try await captureFeedback(fixture.session, name: "rate-limit")
+        fixture.scenario = "delayed"
+        try fixture.setHelperOrigin("https://retry.trycloudflare.com")
+        fixture.session.start()
+        try await fixture.waitUntil { !fixture.session.busy }
+        XCTAssertNil(fixture.session.failure)
+        XCTAssertEqual(fixture.session.status, "Online")
+        XCTAssertEqual(fixture.session.urls?.web, "https://retry.trycloudflare.com/")
+        await fixture.cleanup()
+    }
+
     @MainActor func testDefaultProofBudgetBoundsDNSFailure() async throws {
         let fixture = try InstantVerificationFixture()
         fixture.proofLifetime = 60
