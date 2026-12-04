@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.2](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.1...switchboard-macos-v0.9.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* credit MacRemote in Public Sharing settings ([98f065f](https://github.com/tader/switchboard-macos/commit/98f065f9a88c727ed71a5797e7585c2af464ffb8))
+
 ## [0.9.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.0...switchboard-macos-v0.9.1) (2026-12-03)
 
 
