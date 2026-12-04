@@ -44,6 +44,13 @@ struct PublicSharingSettings: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("public-sharing-mode")
+            Link(destination: URL(string: "https://www.macstories.net/stories/macremote-connect-any-agent-to-your-macs-tools-now-free-and-open-source/")!) {
+                Text("Switchboard’s Cloudflare tunnel support was inspired by Federico Viticci’s \(Text("MacRemote").foregroundStyle(Color(nsColor: .linkColor))).")
+            }
+            .buttonStyle(.plain)
+            .font(.callout)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
             if mode == .instant {
                 Text("Start in seconds without a Cloudflare account. Every fresh tunnel gets a new URL, including after stopping or rebooting.")
             } else {
