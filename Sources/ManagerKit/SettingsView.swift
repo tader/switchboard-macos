@@ -9,7 +9,7 @@ public struct SettingsView: View {
     private var advanced: Bool { editor.pane == .advanced }
     @FocusState private var focusedField: Settings.Field?
     @FocusState private var navigationFocused: Bool
-    @FocusState private var experimentalFocused: Bool
+    @State private var experimentalFocused = false
     @State private var focusedExperimentalRequest = 0
     @State private var tokenExpanded = false
     @State private var pendingInstall: RuntimeRelease?
@@ -95,7 +95,12 @@ public struct SettingsView: View {
         }.frame(minWidth: 420).background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.checkReleases(); refreshTokenStatus(); navigationFocused = true }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshLoginStatus() }
-        .onChange(of: editor.pane) { _, pane in
+        .onChange(of: editor.pane) { previous, pane in
+            if previous == .advanced && pane != .advanced {
+                // Leaving the destination abandons even a request waiting for shutdown.
+                focusedExperimentalRequest = editor.experimentalOpenRequested
+                experimentalFocused = false
+            }
             if pane == .advanced && editor.experimentalOpenRequested > focusedExperimentalRequest {
                 navigationFocused = false; focusedField = nil
             } else if pane == .advanced, let field = editor.firstInvalidField {
