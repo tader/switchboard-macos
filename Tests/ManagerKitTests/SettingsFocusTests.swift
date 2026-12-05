@@ -1,0 +1,186 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import ManagerKit
+
+final class SettingsFocusTests: XCTestCase {
+    @MainActor func testExperimentalCheckboxAcceptsExplicitFocusAndNativeActivation() throws {
+        _ = NSApplication.shared
+        let button = ExperimentalFeaturesToggle.Checkbox()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = button
+        XCTAssertTrue(button.acceptsFirstResponder)
+        XCTAssertTrue(window.makeFirstResponder(button))
+        XCTAssertTrue(window.firstResponder === button)
+        XCTAssertEqual(button.accessibilityIdentifier(), "experimental-features-toggle")
+        XCTAssertEqual(button.accessibilityRole(), .checkBox)
+        var value = false
+        button.changed = { value = $0 }
+        button.performClick(nil)
+        XCTAssertTrue(value)
+        // Send only to this fixture control; no system keyboard injection is needed.
+        let keyUp = try XCTUnwrap(NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ",
+            charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        let keyDown = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ",
+            charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        button.keyDown(with: keyDown)
+        button.keyUp(with: keyUp)
+        XCTAssertFalse(value, "Native Space activation must toggle the checkbox")
+        button.isEnabled = false
+        XCTAssertFalse(button.acceptsFirstResponder)
+        button.performClick(nil)
+        XCTAssertFalse(value)
+    }
+
+    @MainActor func testOptOutFocusAndSpaceInKeySettingsWindow() async throws {
+        let app = NSApplication.shared
+        let (root, manager, host, window) = try fixture()
+        defer { manager.experimentalPolicy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+        let policy = manager.experimentalPolicy
+        let editor = manager.settingsEditor
+        let previousPolicy = app.activationPolicy()
+        defer { window.close(); _ = app.setActivationPolicy(previousPolicy) }
+        _ = app.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+        for _ in 0..<20 {
+            if app.isActive && window.isKeyWindow { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try XCTSkipUnless(app.isActive && window.isKeyWindow, "The native Settings fixture could not acquire an active key window.")
+
+        try await pause()
+        let fullPickerWidth = try XCTUnwrap(panePicker(host)).frame.width
+        for delayed in [false, true] {
+            policy.onDisable = { policy.shutdownStarted(); if !delayed { policy.shutdownFinished(true) } }
+            editor.pane = .sharing
+            try await pause()
+            policy.setEnabled(false)
+            try await pause()
+            XCTAssertEqual(editor.pane, .advanced)
+            let button = try XCTUnwrap(checkbox(host))
+            if delayed {
+                XCTAssertFalse(button.isEnabled)
+                policy.shutdownFinished(true)
+                try await pause()
+            }
+            XCTAssertTrue(button.isEnabled)
+            XCTAssertTrue(window.firstResponder === button, "Opt-out must focus the native checkbox after shutdown")
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                app.postEvent(try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ",
+                    charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)), atStart: false)
+            }
+            try await pause()
+            XCTAssertTrue(policy.enabled, "Space must activate the focused checkbox")
+            XCTAssertTrue(window.firstResponder === button, "Updating navigation must preserve checkbox focus")
+            XCTAssertEqual(editor.pane, .advanced)
+            let picker = try XCTUnwrap(panePicker(host))
+            XCTAssertEqual(picker.segmentCount, 3)
+            XCTAssertEqual(picker.frame.width, fullPickerWidth, accuracy: 1)
+        }
+    }
+
+    @MainActor func testAbandonedRequestDoesNotScrollOnRemount() async throws {
+        let (root, manager, host, window) = try fixture()
+        let policy = manager.experimentalPolicy
+        let editor = manager.settingsEditor
+        defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+        host.layoutSubtreeIfNeeded(); window.display()
+        try await pause()
+        let baseline = try XCTUnwrap(checkbox(host)).convert(.zero, to: host).y
+        editor.pane = .sharing
+        try await pause()
+        policy.onDisable = { policy.shutdownStarted() }
+        policy.setEnabled(false)
+        try await pause()
+        editor.pane = .general
+        try await pause()
+        policy.shutdownFinished(true)
+        try await pause()
+        XCTAssertEqual(editor.pane, .general)
+        editor.pane = .advanced
+        try await pause()
+        let button = try XCTUnwrap(checkbox(host))
+        XCTAssertFalse(window.firstResponder === button, "An abandoned request must not reclaim focus")
+        XCTAssertEqual(button.convert(.zero, to: host).y, baseline, accuracy: 1,
+                       "An abandoned request must not replay its scroll on remount")
+    }
+
+    @MainActor func testPanePickerRestoresFullWidthWhenSpaceReenablesSharing() async throws {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            for delayed in [false, true] {
+                let (root, manager, host, window) = try fixture()
+                let policy = manager.experimentalPolicy
+                let editor = manager.settingsEditor
+                defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+                window.appearance = NSAppearance(named: appearance)
+                host.layoutSubtreeIfNeeded(); window.display()
+                try await pause()
+                let original = try XCTUnwrap(panePicker(host))
+                XCTAssertEqual(original.segmentCount, 3)
+                let fullWidth = original.frame.width
+                policy.onDisable = { policy.shutdownStarted(); if !delayed { policy.shutdownFinished(true) } }
+                editor.pane = .sharing
+                try await pause()
+                policy.setEnabled(false)
+                try await pause()
+                if delayed { policy.shutdownFinished(true); try await pause() }
+                XCTAssertEqual(editor.pane, .advanced)
+                XCTAssertEqual(panePicker(host)?.segmentCount, 2)
+                let toggle = try XCTUnwrap(checkbox(host))
+                XCTAssertTrue(toggle.isEnabled)
+                toggle.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)))
+                try await pause()
+                XCTAssertTrue(policy.enabled)
+                XCTAssertEqual(editor.pane, .advanced, "Re-enabling must not require switching panes")
+                let restored = try XCTUnwrap(panePicker(host))
+                XCTAssertEqual(restored.segmentCount, 3)
+                XCTAssertEqual(restored.label(forSegment: restored.selectedSegment), "Advanced")
+                XCTAssertEqual(restored.frame.width, fullWidth, accuracy: 1,
+                               "The three-pane picker must immediately recover its full title width")
+            }
+        }
+    }
+
+    @MainActor private func pause() async throws { try await Task.sleep(for: .milliseconds(150)) }
+
+    @MainActor private func checkbox(_ view: NSView) -> ExperimentalFeaturesToggle.Checkbox? {
+        if let button = view as? ExperimentalFeaturesToggle.Checkbox { return button }
+        return view.subviews.lazy.compactMap { self.checkbox($0) }.first
+    }
+
+    @MainActor private func panePicker(_ view: NSView) -> NSSegmentedControl? {
+        if let control = view as? NSSegmentedControl, control.segmentCount > 0,
+           control.label(forSegment: 0) == "General" { return control }
+        return view.subviews.lazy.compactMap { self.panePicker($0) }.first
+    }
+
+    @MainActor private func fixture() throws -> (URL, Manager, NSHostingView<SettingsView>, NSWindow) {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var settings = Settings()
+        settings.dataPath = root.appendingPathComponent("data").path
+        settings.statePath = root.appendingPathComponent("state").path
+        settings.startServer = false
+        let file = root.appendingPathComponent("settings.json")
+        try settings.save(file)
+        let manager = Manager(settingsURL: file)
+        manager.checkingReleases = true; manager.releaseLoader = { _ in [] }
+        manager.settingsEditor.draft.dataPath = "/synthetic/data"
+        manager.settingsEditor.draft.statePath = "/synthetic/state"
+        manager.experimentalPolicy.setEnabled(true)
+        manager.settingsEditor.pane = .advanced
+        let host = NSHostingView(rootView: SettingsView(model: manager, appUpdater: AppUpdater(enabled: false)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 700),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        return (root, manager, host, window)
+    }
+}
