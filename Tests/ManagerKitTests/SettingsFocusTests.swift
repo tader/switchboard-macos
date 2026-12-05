@@ -54,6 +54,7 @@ final class SettingsFocusTests: XCTestCase {
         try XCTSkipUnless(app.isActive && window.isKeyWindow, "The native Settings fixture could not acquire an active key window.")
 
         try await pause()
+        let fullPickerWidth = try XCTUnwrap(panePicker(host)).frame.width
         for delayed in [false, true] {
             policy.onDisable = { policy.shutdownStarted(); if !delayed { policy.shutdownFinished(true) } }
             editor.pane = .sharing
@@ -76,6 +77,11 @@ final class SettingsFocusTests: XCTestCase {
             }
             try await pause()
             XCTAssertTrue(policy.enabled, "Space must activate the focused checkbox")
+            XCTAssertTrue(window.firstResponder === button, "Updating navigation must preserve checkbox focus")
+            XCTAssertEqual(editor.pane, .advanced)
+            let picker = try XCTUnwrap(panePicker(host))
+            XCTAssertEqual(picker.segmentCount, 3)
+            XCTAssertEqual(picker.frame.width, fullPickerWidth, accuracy: 1)
         }
     }
 
@@ -105,11 +111,55 @@ final class SettingsFocusTests: XCTestCase {
                        "An abandoned request must not replay its scroll on remount")
     }
 
+    @MainActor func testPanePickerRestoresFullWidthWhenSpaceReenablesSharing() async throws {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            for delayed in [false, true] {
+                let (root, manager, host, window) = try fixture()
+                let policy = manager.experimentalPolicy
+                let editor = manager.settingsEditor
+                defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+                window.appearance = NSAppearance(named: appearance)
+                host.layoutSubtreeIfNeeded(); window.display()
+                try await pause()
+                let original = try XCTUnwrap(panePicker(host))
+                XCTAssertEqual(original.segmentCount, 3)
+                let fullWidth = original.frame.width
+                policy.onDisable = { policy.shutdownStarted(); if !delayed { policy.shutdownFinished(true) } }
+                editor.pane = .sharing
+                try await pause()
+                policy.setEnabled(false)
+                try await pause()
+                if delayed { policy.shutdownFinished(true); try await pause() }
+                XCTAssertEqual(editor.pane, .advanced)
+                XCTAssertEqual(panePicker(host)?.segmentCount, 2)
+                let toggle = try XCTUnwrap(checkbox(host))
+                XCTAssertTrue(toggle.isEnabled)
+                toggle.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)))
+                try await pause()
+                XCTAssertTrue(policy.enabled)
+                XCTAssertEqual(editor.pane, .advanced, "Re-enabling must not require switching panes")
+                let restored = try XCTUnwrap(panePicker(host))
+                XCTAssertEqual(restored.segmentCount, 3)
+                XCTAssertEqual(restored.label(forSegment: restored.selectedSegment), "Advanced")
+                XCTAssertEqual(restored.frame.width, fullWidth, accuracy: 1,
+                               "The three-pane picker must immediately recover its full title width")
+            }
+        }
+    }
+
     @MainActor private func pause() async throws { try await Task.sleep(for: .milliseconds(150)) }
 
     @MainActor private func checkbox(_ view: NSView) -> ExperimentalFeaturesToggle.Checkbox? {
         if let button = view as? ExperimentalFeaturesToggle.Checkbox { return button }
         return view.subviews.lazy.compactMap { self.checkbox($0) }.first
+    }
+
+    @MainActor private func panePicker(_ view: NSView) -> NSSegmentedControl? {
+        if let control = view as? NSSegmentedControl, control.segmentCount > 0,
+           control.label(forSegment: 0) == "General" { return control }
+        return view.subviews.lazy.compactMap { self.panePicker($0) }.first
     }
 
     @MainActor private func fixture() throws -> (URL, Manager, NSHostingView<SettingsView>, NSWindow) {
