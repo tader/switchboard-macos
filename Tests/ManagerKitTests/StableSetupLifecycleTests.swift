@@ -3,8 +3,44 @@ import Foundation
 import XCTest
 @testable import ManagerKit
 
+private final class StableProofURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.hasSuffix(".example.com") == true
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let origin = "https://" + url.host!
+        let scenario = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
+        let body: String
+        switch url.path {
+        case "/.well-known/oauth-authorization-server": body = "{\"issuer\":\"\(origin)\"}"
+        case "/.well-known/oauth-protected-resource/mcp":
+            body = "{\"resource\":\"\(origin)/mcp\",\"authorization_servers\":[\"\(origin)\"]}"
+        default: body = scenario == "success" ? "fixture" : "DO-NOT-LOG response body"
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: scenario == "unavailable" ? 503 : 200,
+            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class StableSetupLifecycleTests: XCTestCase {
     @MainActor func testDomainConfirmationLeavesIngressOffAndExplicitStartActivates() async throws {
+        try await exerciseStart(firstResponse: "success")
+    }
+
+    @MainActor func testWrongResponseKeepsOffAndRetryReusesReservation() async throws {
+        try await exerciseStart(firstResponse: "mismatch")
+    }
+
+    @MainActor func testHTTPFailureIsDistinctFromWrongProof() async throws {
+        try await exerciseStart(firstResponse: "unavailable")
+    }
+
+    @MainActor private func exerciseStart(firstResponse: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -36,11 +72,21 @@ final class StableSetupLifecycleTests: XCTestCase {
         session.saveConnector = { value, _ in savedToken.value = value }
         session.readConnector = { _ in savedToken.value }
         session.installHelper = { _ in helper }
-        manager.sharingProof = { _, _, _, _ in }
-        manager.sharingDiscovery = { _ in }
+        manager.sharingProof = { origin, probe, expected, expiry in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StableProofURLProtocol.self]
+            try await PublicSharingProof.verify(origin: origin, probe: probe, expected: expected,
+                                                expiresAt: expiry, configuration: configuration)
+        }
+        manager.sharingDiscovery = { origin in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StableProofURLProtocol.self]
+            try await PublicSharingProof.verifyDiscovery(origin: origin, configuration: configuration)
+        }
         manager.sharingPublication = { _, _ in }
 
         var calls: [String] = []
+        var scenario = firstResponse
         manager.accountCommandWriter = { [weak manager] command in
             guard let payload = command["payload"] as? [String: Any],
                   let id = command["requestId"] as? String,
@@ -54,16 +100,16 @@ final class StableSetupLifecycleTests: XCTestCase {
                 result["fingerprint256"] = fingerprint
             case "stage":
                 result["generation"] = "stable-fixture"
-                result["probeUrl"] = "https://example.com/proof"
+                result["probeUrl"] = session.reservation!.origin + "/.well-known/switchboard-ingress-proof?challenge=" + scenario
                 result["expectedResponse"] = "fixture"
-                result["expiresAt"] = Date().addingTimeInterval(30).timeIntervalSince1970 * 1000
+                result["expiresAt"] = Date().addingTimeInterval(2.8).timeIntervalSince1970 * 1000
             case "commit":
                 guard let base = session.reservation?.origin else { return false }
                 result["state"] = "online"
                 result["mode"] = "stable"
                 result["generation"] = "stable-fixture"
                 result["urls"] = ["web": base + "/", "api": base + "/api", "mcp": base + "/mcp"]
-            case "stop": result["state"] = "off"
+            case "stop", "revoke": result["state"] = "off"
             default: return false
             }
             guard let encoded = try? JSONSerialization.data(withJSONObject: result) else { return false }
@@ -101,15 +147,52 @@ final class StableSetupLifecycleTests: XCTestCase {
         XCTAssertNil(session.urls)
         XCTAssertTrue(session.canStart)
 
-        session.start()
-        for _ in 0..<100 {
-            if !session.busy { break }
-            try await Task.sleep(for: .milliseconds(10))
+        let reservation = try XCTUnwrap(session.reservation)
+        let reservationFile = root.appendingPathComponent(".public-sharing/stable.json")
+        let savedReservation = try Data(contentsOf: reservationFile)
+        func startAndWait() async throws {
+            session.start()
+            XCTAssertNil(session.urls)
+            for _ in 0..<400 {
+                if !session.busy { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(session.busy)
         }
-        XCTAssertEqual(calls, ["prepare", "stop", "prepare", "stage", "commit"])
+        try await startAndWait()
+        if firstResponse != "success" {
+            XCTAssertEqual(session.status, "Off")
+            XCTAssertNil(session.urls)
+            XCTAssertNotNil(session.failure)
+            XCTAssertFalse(calls.contains("commit"))
+            XCTAssertEqual(session.reservation, reservation)
+            XCTAssertEqual(try Data(contentsOf: reservationFile), savedReservation)
+            let log = try String(contentsOf: URL(fileURLWithPath: manager.settings.statePath).appendingPathComponent("manager.log"), encoding: .utf8)
+            XCTAssertTrue(log.contains(firstResponse == "unavailable" ? "reason=http-503" : "reason=proof-mismatch-or-expired"))
+            for secret in ["DO-NOT-LOG", reservation.origin, root.path, "connector-fixture"] {
+                XCTAssertFalse(log.contains(secret))
+            }
+            XCTAssertTrue(session.canStart)
+            scenario = "success"
+            try await startAndWait()
+        }
         XCTAssertEqual(session.status, "Online")
         XCTAssertNotNil(session.urls)
         let stopped = await session.stop()
         XCTAssertTrue(stopped)
+        XCTAssertEqual(session.status, "Off")
+        XCTAssertNil(session.urls)
+        try await startAndWait()
+        XCTAssertEqual(session.status, "Online")
+        XCTAssertEqual(session.urls?.web, reservation.origin + "/")
+        XCTAssertEqual(session.reservation, reservation)
+        XCTAssertEqual(try Data(contentsOf: reservationFile), savedReservation)
+        // Reload the persisted reservation as a fresh session would on app launch.
+        let reloaded = SharingSession(manager: manager)
+        reloaded.updateReadiness()
+        XCTAssertEqual(reloaded.reservation, reservation)
+        XCTAssertEqual(savedToken.value, "connector-fixture")
+        let finalStop = await session.stop()
+        XCTAssertTrue(finalStop)
     }
 }

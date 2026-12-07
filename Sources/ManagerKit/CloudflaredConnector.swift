@@ -40,6 +40,9 @@ import Darwin
     private let directory: URL
     private var buffer = Data()
     private var ownership = ConnectorOwnership()
+    enum RouteStatus: String { case unknown, applied, rejected }
+    private(set) var routeStatus: RouteStatus = .unknown
+    private(set) var registered = false
     private(set) var origin: URL?
     private(set) var invalidAnnouncement = false
     var onExit: (() -> Void)?
@@ -114,8 +117,16 @@ import Darwin
             let line = Data(buffer.prefix(upTo: end))
             buffer.removeSubrange(...end)
             guard let log = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let message = log["message"] as? String,
-                  let candidate = Self.announcement(message) else { continue }
+                  let message = log["message"] as? String else { continue }
+            // Retain only fixed categories. Remote configuration logs can contain
+            // local paths, hostnames and credentials; never persist the raw line.
+            switch message {
+            case "Registered tunnel connection": registered = true
+            case "Updated to new configuration": routeStatus = .applied
+            case "Failed to update ingress", "Failed to deserialize new configuration": routeStatus = .rejected
+            default: break
+            }
+            guard let candidate = Self.announcement(message) else { continue }
             guard let parsed = try? PublicSharingProof.origin(candidate, mode: .instant),
                   origin == nil || origin == parsed else {
                 invalidAnnouncement = true

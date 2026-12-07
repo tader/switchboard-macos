@@ -2,6 +2,7 @@ import Foundation
 
 enum PublicSharingProofError: Error {
     case invalidOrigin, invalidChallenge, unexpectedResponse, discoveryMismatch
+    case httpStatus(Int), invalidResponse, responseTooLarge
 }
 
 struct PublicSharingProof {
@@ -24,7 +25,7 @@ struct PublicSharingProof {
         switch proof {
         case .invalidOrigin, .invalidChallenge:
             return "The public link’s verification details are invalid or expired. Try Start again."
-        case .unexpectedResponse:
+        case .unexpectedResponse, .httpStatus, .invalidResponse, .responseTooLarge:
             return "The public link did not return Switchboard’s verification response. Try Start again."
         case .discoveryMismatch:
             return "The public link’s API settings could not be verified. Try Start again."
@@ -136,13 +137,14 @@ struct PublicSharingProof {
         var request = URLRequest(url: url)
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         let (body, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url == url, http.expectedContentLength <= limit else {
-            throw PublicSharingProofError.unexpectedResponse
+        guard let http = response as? HTTPURLResponse, http.url == url else {
+            throw PublicSharingProofError.invalidResponse
         }
+        guard http.statusCode == 200 else { throw PublicSharingProofError.httpStatus(http.statusCode) }
+        guard http.expectedContentLength <= limit else { throw PublicSharingProofError.responseTooLarge }
         var bytes = Data()
         for try await byte in body {
-            guard bytes.count < limit else { throw PublicSharingProofError.unexpectedResponse }
+            guard bytes.count < limit else { throw PublicSharingProofError.responseTooLarge }
             bytes.append(byte)
         }
         try Task.checkCancellation()

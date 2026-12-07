@@ -450,6 +450,7 @@ import Foundation
                 monitor(owned: owned, origin: origin, mode: selected, generation: generation, attempt: current)
             } catch {
                 guard attempt == current else { return }
+                if selected == .stable { manager.logStableSharingFailure(error, connector: child) }
                 operation = nil
                 let message = (error as? PublicSharingIPCError) == .stableEndpointRecoveryRequired
                     ? "Stable Link needs local recovery of its saved endpoint or certificate before it can start."
