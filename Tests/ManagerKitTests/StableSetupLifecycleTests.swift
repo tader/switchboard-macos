@@ -20,7 +20,7 @@ private final class StableProofURLProtocol: URLProtocol, @unchecked Sendable {
             body = "{\"resource\":\"\(origin)/mcp\",\"authorization_servers\":[\"\(origin)\"]}"
         default: body = (scenario == "success" || scenario == "discovery-unavailable") ? "fixture" : "DO-NOT-LOG response body"
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: scenario == "unavailable" ? 503 : 200,
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: scenario == "unavailable" ? 503 : (scenario?.hasPrefix("core-") == true ? 404 : 200),
             httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -63,6 +63,14 @@ final class StableSetupLifecycleTests: XCTestCase {
 
     @MainActor func testUserStopDuringStartDoesNotLogFailure() async throws {
         try await exerciseStart(firstResponse: "stop")
+    }
+
+    @MainActor func testCoreSeenAndUnseenRemainOffForHTTP404() async throws {
+        try await exerciseStart(firstResponse: "core-seen")
+        try await exerciseStart(firstResponse: "core-unseen")
+        try await exerciseStart(firstResponse: "core-legacy")
+        try await exerciseStart(firstResponse: "core-race")
+        try await exerciseStart(firstResponse: "core-expiry")
     }
 
     @MainActor private func exerciseStart(firstResponse: String) async throws {
@@ -135,11 +143,31 @@ final class StableSetupLifecycleTests: XCTestCase {
                     result["mode"] = "stable"
                     result["generation"] = "stable-fixture"
                     result["urls"] = ["web": base + "/", "api": base + "/api", "mcp": base + "/mcp"]
-                case "stop", "revoke": result["state"] = "off"
+                case "revoke":
+                    result["state"] = "off"
+                    if ["core-seen", "core-race", "core-expiry"].contains(scenario) { result["proofRequestSeen"] = true }
+                    if scenario == "core-unseen" { result["proofRequestSeen"] = false }
+                case "stop": result["state"] = "off"
                 default: return false
                 }
                 guard let encoded = try? JSONSerialization.data(withJSONObject: result) else { return false }
-                manager?.receive(encoded + Data([10]))
+                if operation == "revoke" && scenario == "core-expiry" {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        manager?.receive(encoded + Data([10]))
+                    }
+                } else {
+                    manager?.receive(encoded + Data([10]))
+                    if operation == "revoke" && scenario == "core-race" {
+                        // Reset transport after reply receipt, before its waiter resumes.
+                        manager?.publicSharingIPC.invalidate()
+                        manager?.publicSharingIPC.update(status: [
+                            "ready": true, "lifecycle": "open", "sharingBridge": ["protocol": 2, "priorityStop": true],
+                            "sharing": ["protocol": 2, "priorityStop": true, "ingress": "loopback-tls",
+                                        "proof": "manager-https-v2", "instance": "fixture", "modes": ["instant", "stable"]]
+                        ])
+                    }
+                }
                 return true
             }
         }
@@ -238,7 +266,10 @@ final class StableSetupLifecycleTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: reservationFile), savedReservation)
             let log = try String(contentsOf: URL(fileURLWithPath: manager.settings.statePath).appendingPathComponent("manager.log"), encoding: .utf8)
             let expectedPhase = firstResponse == "discovery-unavailable" ? "discovery" : "proof"
-            let expectedReason = firstResponse == "mismatch" ? "proof-mismatch-or-expired" : "http-503"
+            let expectedReason = firstResponse == "mismatch" ? "proof-mismatch-or-expired" :
+                (firstResponse.hasPrefix("core-") ? "http-404" : "http-503")
+            let seen = firstResponse == "core-seen" ? "seen" : (firstResponse == "core-unseen" ? "unseen" : "unknown")
+            XCTAssertTrue(log.contains("core-proof=\(seen)"))
             XCTAssertTrue(log.contains("phase=\(expectedPhase) reason=\(expectedReason)"))
             XCTAssertEqual(log.split(separator: "\n").filter { $0.contains("stable-sharing-failed") }.count, 1)
             for secret in ["DO-NOT-LOG", reservation.origin, root.path, "connector-fixture"] {

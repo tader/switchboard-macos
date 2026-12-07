@@ -537,7 +537,8 @@ import LocalAuthentication
         writeOperationalLog(event)
     }
 
-    func logStableSharingFailure(_ error: Error, phase: SharingVerificationPhase, connector: CloudflaredConnector?) {
+    func logStableSharingFailure(_ error: Error, phase: SharingVerificationPhase, connector: CloudflaredConnector?,
+                                 proofSeen: SharingObservation, proofRoute: AppliedRouteMatch) {
         let reason: String
         switch error {
         case PublicSharingProofError.httpStatus(let status) where (100...599).contains(status): reason = "http-\(status)"
@@ -549,7 +550,7 @@ import LocalAuthentication
         case is URLError: reason = "network"
         default: reason = "startup"
         }
-        writeOperationalLog("stable-sharing-failed phase=\(phase.rawValue) reason=\(reason) connector=\(connector?.isRunning == true ? "running" : "stopped") registered=\(connector?.registered == true) route=\(connector?.routeStatus.rawValue ?? "unknown")")
+        writeOperationalLog("stable-sharing-failed phase=\(phase.rawValue) reason=\(reason) connector=\(connector?.isRunning == true ? "running" : "stopped") registered=\(connector?.registered == true) route=\(connector?.routeStatus.rawValue ?? "unknown") proof-route=\(proofRoute.rawValue) core-proof=\(proofSeen.rawValue)")
     }
 
     private func writeOperationalLog(_ event: String) {
@@ -622,7 +623,9 @@ import LocalAuthentication
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
                                 staged: PublicSharingReply, revokeOnFailure: Bool = true,
                                 willCommit: () throws -> Void = {}, didCommit: () throws -> Void = {},
-                                phaseChanged: (SharingVerificationPhase) -> Void = { _ in }, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+                                phaseChanged: (SharingVerificationPhase) -> Void = { _ in },
+                                proofAttempt: (Bool) -> Void = { _ in },
+                                proofObservation: (SharingObservation) -> Void = { _ in }, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
         guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
               staged.generation == generation, let probe = staged.probeUrl,
               let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
@@ -630,6 +633,7 @@ import LocalAuthentication
             throw PublicSharingProofError.invalidChallenge
         }
         let epoch = publicSharingIPC.epoch
+        let proofExpiry = Date(timeIntervalSince1970: expiresAt / 1000)
         func checkCurrent() throws {
             try Task.checkCancellation()
             guard publicSharingIPC.epoch == epoch, isCurrent() else {
@@ -638,12 +642,18 @@ import LocalAuthentication
         }
         do {
             try checkCurrent()
-            let proofExpiry = Date(timeIntervalSince1970: expiresAt / 1000)
             let deadline = min(proofExpiry, Date().addingTimeInterval(45))
             phaseChanged(.proof)
             while true {
                 do {
-                    try await sharingProof(origin, probe, expected, deadline)
+                    proofAttempt(true)
+                    do {
+                        try await sharingProof(origin, probe, expected, deadline)
+                    } catch {
+                        proofAttempt(false)
+                        throw error
+                    }
+                    proofAttempt(false)
                     break
                 } catch {
                     try checkCurrent()
@@ -673,7 +683,15 @@ import LocalAuthentication
                 let cleanup = Task {
                     try await sharingCommand("revoke", parameters: ["generation": generation])
                 }
-                _ = await cleanup.result
+                // Revoke advances the IPC epoch. The reply's local receive stamp
+                // excludes a competing Stop even if it runs before this task resumes.
+                if case .success(let reply) = await cleanup.result,
+                   mode == .stable, !Task.isCancelled, isCurrent(), Date() < proofExpiry,
+                   publicSharingIPC.epoch == reply.transportEpoch,
+                   publicSharingIPC.capability?.instance == capability.instance,
+                   let seen = reply.proofRequestSeen {
+                    proofObservation(seen ? .seen : .unseen)
+                }
             }
             throw error
         }

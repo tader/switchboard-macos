@@ -9,11 +9,23 @@ enum SharingStartupError: Error { case connectorExited }
     var phase: SharingVerificationPhase = .startup
     var finished = false
     private var recorded = false
+    var proofSeen: SharingObservation = .unknown
+    private var dispatchRoute: AppliedRouteSnapshot?
+    private var completionRoute: AppliedRouteSnapshot?
+
+    func proofAttempt(_ dispatch: Bool, connector: CloudflaredConnector) {
+        if dispatch { dispatchRoute = connector.appliedRoute; completionRoute = nil }
+        else { completionRoute = connector.appliedRoute }
+    }
+
+    private var proofRoute: AppliedRouteMatch {
+        dispatchRoute?.ending(at: completionRoute) ?? .unknown
+    }
 
     func record(_ error: Error, manager: Manager, connector: CloudflaredConnector?) {
         guard !finished, !recorded else { return }
         recorded = true
-        manager.logStableSharingFailure(error, phase: phase, connector: connector)
+        manager.logStableSharingFailure(error, phase: phase, connector: connector, proofSeen: proofSeen, proofRoute: proofRoute)
     }
 }
 
@@ -424,7 +436,7 @@ enum SharingStartupError: Error { case connectorExited }
                 guard let helper else { throw PublicSharingIPCError.interrupted }
                 status = "Starting link…"
                 try policy.recordLaunch(run)
-                let owned = try CloudflaredConnector(helper: helper, directory: run, ingress: ingress, ca: ca, token: token)
+                let owned = try CloudflaredConnector(helper: helper, directory: run, ingress: ingress, ca: ca, token: token, expectedOrigin: stableOrigin)
                 attach(owned)
                 status = "Waiting for public address…"
                 var origin = stableOrigin
@@ -457,7 +469,9 @@ enum SharingStartupError: Error { case connectorExited }
                 try checkConsent(consent, instance)
                 status = "Checking public access…"
                 let verified = try await manager.verifySharingCandidate(origin: origin, mode: selected, generation: generation, staged: staged,
-                    phaseChanged: { diagnostic?.phase = $0 }) {
+                    phaseChanged: { diagnostic?.phase = $0 },
+                    proofAttempt: { diagnostic?.proofAttempt($0, connector: owned) },
+                    proofObservation: { diagnostic?.proofSeen = $0 }) {
                     self.policy.enabled && self.policy.epoch == consent && self.attempt == current && self.child === owned && owned.isRunning && !owned.invalidAnnouncement
                 }
                 try checkConsent(consent, instance)

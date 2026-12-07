@@ -51,12 +51,23 @@ jobs:
           npm run build --prefix web
           bash scripts/download-runtime-node.sh '${{ matrix.runtime_arch }}' "$RUNNER_TEMP/node"
           python3 scripts/package-runtime.py --node "$RUNNER_TEMP/node/node-v24.22.3-darwin-${{ matrix.runtime_arch }}/bin/node" --arch '${{ matrix.runtime_arch }}' --revision "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/fixed-core"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: tader/switchboard
+          ref: e07dbe4405a6c04da1c88b1271a7beb3e5c77d26
+          path: .attribution-core
+          persist-credentials: false
+      - name: Prepare the private proof attribution fixture
+        working-directory: .attribution-core
+        run: npm ci
       - run: swift test
         env:
           SWITCHBOARD_TEST_RUNTIME_ASSETS: ${{ runner.temp }}/core
           SWITCHBOARD_TEST_FIXED_RUNTIME_ASSETS: ${{ runner.temp }}/fixed-core
           SWITCHBOARD_TEST_AFFECTED_RUNTIME_ASSETS: ${{ runner.temp }}/affected-core
           SWITCHBOARD_UI_SNAPSHOT_DIR: ${{ runner.temp }}/ui
+          SWITCHBOARD_TEST_ATTRIBUTION_CORE: ${{ github.workspace }}/.attribution-core
+          SWITCHBOARD_TEST_ATTRIBUTION_NODE: ${{ runner.temp }}/node/node-v24.22.3-darwin-${{ matrix.runtime_arch }}/bin/node
       - run: bash scripts/bundle.sh '${{ matrix.arch }}'
       - run: python3 scripts/test-app-update-configuration.py
       - run: python3 scripts/test-app-updates.py

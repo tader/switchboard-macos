@@ -75,3 +75,39 @@ Live tunnel behavior and a real core/app restart remain unverified.
 After phase, helper-exit and fresh-manager coverage: `swift test` completed with
 104 tests, 4 skipped, zero failures. All six Stable setup lifecycle cases passed.
 The same optional runtime asset and fixture-window checks were skipped.
+
+Request attribution instrumentation
+
+The failure line now has proof-route=match|mismatch|unknown and
+core-proof=seen|unseen|unknown. Applied route comparison accepts only the bounded
+shape this helper provisions, compares effective origin options transiently,
+and retains no raw configuration. Unsupported earlier wildcard/path expressions,
+missing comparison fields, absent version, or oversized lines yield unknown.
+Rejected updates retain the last successful observation. Each GET snapshots the
+observation before dispatch and after completion; an intervening/late update
+cannot be credited to that GET.
+
+A new core may include proofRequestSeen on the existing revoke reply. The Mac
+uses it only for the matching private request, instance, Start, unexpired proof,
+and transport receive epoch. A reset between receiving a reply and resuming its
+waiter therefore remains unknown. Older cores and lost/expired replies stay
+unknown. This evidence never changes proof verification, commit, retirement, or
+priority Stop. It describes whether the exact challenge selected proof at least
+once during the generation, not which retry or replica returned the terminal
+response. Header guesses are not used as attribution.
+
+Offline validation includes a real core controller with TLS on loopback,
+connected through synthetic private IPC to normal Mac Start and the native proof
+checker. One proxy returns 404 before forwarding; another forwards the exact GET
+to the staged core and substitutes 404. They report unseen/seen respectively and
+both stay Off with zero commits. The unaltered case reaches Online and preserves
+the reservation. A fake connector is used; no tunnel or installed app is started.
+The workflow pins the fixture's core commit for both native architectures.
+Local reproduction uses SWITCHBOARD_TEST_ATTRIBUTION_CORE (checkout root) and
+SWITCHBOARD_TEST_ATTRIBUTION_NODE (Node 24 executable), then swift test.
+
+Attribution validation: full swift test with the real-core fixture configured
+completed with 110 tests, four skipped, zero failures. The same three optional
+packaged-runtime asset checks and one fixture-window activation check skipped.
+The real-core attribution integration did run and passed. Core ingress, bridge
+and compatibility coverage passed 14 tests; core TypeScript typechecking passed.

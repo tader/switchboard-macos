@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CoreFoundation
 
 @MainActor final class CloudflaredConnector {
     private static let supervise = """
@@ -39,6 +40,12 @@ import Darwin
     private let output = Pipe()
     private let directory: URL
     private var buffer = Data()
+    private var discardingLine = false
+    private let routeExpectation: StableRouteExpectation?
+    private(set) var appliedRoute = AppliedRouteSnapshot(serial: 0, result: .unknown)
+    private func applied(_ result: AppliedRouteMatch) {
+        appliedRoute = AppliedRouteSnapshot(serial: appliedRoute.serial &+ 1, result: result)
+    }
     private var ownership = ConnectorOwnership()
     enum RouteStatus: String { case unknown, applied, rejected }
     private(set) var routeStatus: RouteStatus = .unknown
@@ -50,8 +57,11 @@ import Darwin
         process.isRunning || ownership.connector.map { !$0.exited } == true
     }
 
-    init(helper: URL, directory: URL, ingress: URL, ca: URL, token: String? = nil) throws {
+    init(helper: URL, directory: URL, ingress: URL, ca: URL, token: String? = nil, expectedOrigin: URL? = nil) throws {
         self.directory = directory
+        routeExpectation = expectedOrigin?.host.map {
+            StableRouteExpectation(host: $0, service: ingress.absoluteString, caPath: ca.path)
+        }
         let config = directory.appendingPathComponent("config.yml")
         try "{}\n".write(to: config, atomically: true, encoding: .utf8)
         var arguments = ["tunnel", "--config", config.path, "--no-autoupdate", "--output", "json", "--metrics", "127.0.0.1:0"]
@@ -112,32 +122,51 @@ import Darwin
     }
 
     private func consume(_ bytes: Data) {
-        buffer.append(bytes)
-        while let end = buffer.firstIndex(of: 10) {
-            let line = Data(buffer.prefix(upTo: end))
-            buffer.removeSubrange(...end)
-            guard let log = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let message = log["message"] as? String else { continue }
-            // Retain only fixed categories. Remote configuration logs can contain
-            // local paths, hostnames and credentials; never persist the raw line.
-            switch message {
-            case "Registered tunnel connection": registered = true
-            case "Updated to new configuration": routeStatus = .applied
-            case "Failed to update ingress", "Failed to deserialize new configuration": routeStatus = .rejected
-            default: break
-            }
-            guard let candidate = Self.announcement(message) else { continue }
-            guard let parsed = try? PublicSharingProof.origin(candidate, mode: .instant),
-                  origin == nil || origin == parsed else {
-                invalidAnnouncement = true
+        // Bound each complete line before parsing, including newline-terminated
+        // oversized events. Never persist raw configuration or helper output.
+        for byte in bytes {
+            if discardingLine {
+                if byte == 10 { discardingLine = false }
                 continue
             }
-            origin = parsed
+            if byte == 10 {
+                consumeLine(buffer)
+                buffer.removeAll(keepingCapacity: true)
+            } else if buffer.count < 64 * 1024 {
+                buffer.append(byte)
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+                discardingLine = true
+                applied(.unknown)
+                if routeExpectation == nil { invalidAnnouncement = true }
+            }
         }
-        if buffer.count > 64 * 1024 {
+    }
+
+    private func consumeLine(_ line: Data) {
+        guard let log = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let message = log["message"] as? String else { return }
+        switch message {
+        case "Registered tunnel connection": registered = true
+        case "Updated to new configuration":
+            routeStatus = .applied
+            let version = log["version"] as? NSNumber
+            let validVersion = version.map {
+                CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue >= 0 &&
+                    $0.doubleValue <= Double(Int32.max) && $0.doubleValue.rounded() == $0.doubleValue
+            } ?? false
+            applied(validVersion ? (routeExpectation?.compare(log["config"]) ?? .unknown) : .unknown)
+        case "Failed to update ingress", "Failed to deserialize new configuration":
+            routeStatus = .rejected // The last successfully applied snapshot survives.
+        default: break
+        }
+        guard let candidate = Self.announcement(message) else { return }
+        guard let parsed = try? PublicSharingProof.origin(candidate, mode: .instant),
+              origin == nil || origin == parsed else {
             invalidAnnouncement = true
-            buffer.removeAll()
+            return
         }
+        origin = parsed
     }
 
     static func announcement(_ message: String) -> String? {

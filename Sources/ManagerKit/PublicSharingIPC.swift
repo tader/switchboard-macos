@@ -50,6 +50,10 @@ struct PublicSharingReply: Decodable, Sendable {
     let probeUrl: String?
     let expectedResponse: String?
     let expiresAt: Double?
+    let proofRequestSeen: Bool?
+    // Stamped locally when the matching private reply is received. Never trust
+    // a later epoch read after a waiting task resumes.
+    var transportEpoch: UUID? = nil
 }
 
 enum PublicSharingIPCError: Error, Equatable {
@@ -121,7 +125,9 @@ enum PublicSharingIPCError: Error, Equatable {
         } else {
             do {
                 let bytes = try JSONSerialization.data(withJSONObject: message)
-                request.resume(returning: try JSONDecoder().decode(PublicSharingReply.self, from: bytes))
+                var reply = try JSONDecoder().decode(PublicSharingReply.self, from: bytes)
+                reply.transportEpoch = epoch
+                request.resume(returning: reply)
             } catch {
                 request.resume(throwing: PublicSharingIPCError.rejected)
             }
