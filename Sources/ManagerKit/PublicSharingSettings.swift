@@ -246,7 +246,6 @@ struct PublicSharingSettings: View {
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .focusable()
             .onKeyPress(keys: [.space, .return], phases: .down) { _ in
                 openURL(url)
                 return .handled
@@ -255,7 +254,6 @@ struct PublicSharingSettings: View {
             .layoutPriority(1)
             Spacer(minLength: 0)
             Button("Copy", action: copyLink)
-                .focusable()
                 .onKeyPress(keys: [.space, .return], phases: .down) { _ in
                     copyLink()
                     return .handled
