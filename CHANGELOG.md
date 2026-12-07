@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.3...switchboard-macos-v0.10.0) (2026-12-07)
+
+
+### Features
+
+* edit Cloudflare settings and regenerate Stable Link on macOS ([b321b77](https://github.com/tader/switchboard-macos/commit/b321b774578ba03170b3ad919559944c53f6cde6))
+
 ## [0.9.3](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.2...switchboard-macos-v0.9.3) (2026-12-07)
 
 
