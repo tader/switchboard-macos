@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PublicSharingSettings: View {
     @ObservedObject var session: SharingSession
+    @Environment(\.openURL) private var openURL
     @State private var destination: PublicSharingMode?
     @State private var switchPrompt = false
     @State private var regeneratePrompt = false
@@ -17,6 +18,10 @@ struct PublicSharingSettings: View {
     @State private var copied: String?
 
     private var mode: PublicSharingMode { session.mode }
+    private var reservedURL: URL? {
+        guard let origin = session.reservation?.origin else { return nil }
+        return try? PublicSharingProof.origin(origin, mode: .stable)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -56,8 +61,20 @@ struct PublicSharingSettings: View {
             } else {
                 Text("Use your Cloudflare account and a Cloudflare-managed domain. Your hostname stays the same when you restart.")
                 if let saved = session.reservation {
-                    Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
-                        .textSelection(.enabled)
+                    if let reservedURL {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Reserved address")
+                            linkActions(reservedURL, label: "Stable Link") {
+                                session.consentEnabled && self.reservedURL == reservedURL
+                            }
+                            if copied == "Stable Link" {
+                                Text("Copied Stable Link").font(.callout)
+                            }
+                        }
+                    } else {
+                        Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
+                            .textSelection(.enabled)
+                    }
                     Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link",
                            action: showStableRotation)
                     .focusable()
@@ -136,11 +153,14 @@ struct PublicSharingSettings: View {
                             Text("The current URL will stop working. Update any bookmarks or clients that use it.")
                         }
                 }
-                if let copied { Text("Copied \(copied)").font(.callout) }
+                if let copied, copied != "Stable Link" { Text("Copied \(copied)").font(.callout) }
             }
         }
         .onChange(of: mode) { _, _ in plan = nil; token = ""; copied = nil }
         .onChange(of: session.status) { _, _ in copied = nil }
+        .onChange(of: reservedURL) { _, _ in
+            if copied == "Stable Link" { copied = nil }
+        }
         .confirmationDialog("Switch public sharing mode?", isPresented: $switchPrompt) {
             Button("Stop and switch") { if let destination { Task { await session.select(destination) } } }
             if let destination, session.autostart(destination) {
@@ -201,16 +221,47 @@ struct PublicSharingSettings: View {
         }
     }
 
-    private func endpoint(_ label: String, _ url: String) -> some View {
-        LabeledContent(label) {
-            Text(url).textSelection(.enabled)
-            Button("Copy") {
-                guard session.consentEnabled, session.urls != nil, Self.copy(url, to: .general) else { return }
-                copied = label
-                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
-                    userInfo: [.announcement: "Copied \(label)", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+    private func endpoint(_ label: String, _ address: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+            if let url = URL(string: address) {
+                linkActions(url, label: label) {
+                    session.consentEnabled && session.urls != nil
+                }
             }
-            .accessibilityLabel("Copy \(label)")
+        }
+    }
+
+    private func linkActions(_ url: URL, label: String, canCopy: @escaping () -> Bool) -> some View {
+        func copyLink() {
+            guard canCopy(), Self.copy(url.absoluteString, to: .general) else { return }
+            copied = label
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                userInfo: [.announcement: "Copied \(label)", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+
+        return HStack(alignment: .top, spacing: 8) {
+            Link(destination: url) {
+                Text(url.absoluteString)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .focusable()
+            .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                openURL(url)
+                return .handled
+            }
+            .help(url.absoluteString)
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+            Button("Copy", action: copyLink)
+                .focusable()
+                .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                    copyLink()
+                    return .handled
+                }
+                .accessibilityLabel("Copy \(label)")
+                .fixedSize()
         }
     }
 
