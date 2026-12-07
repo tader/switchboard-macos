@@ -54,6 +54,7 @@ struct PublicSharingReply: Decodable, Sendable {
     // Stamped locally when the matching private reply is received. Never trust
     // a later epoch read after a waiting task resumes.
     var transportEpoch: UUID? = nil
+    var transportSubmissionEpoch: UUID? = nil
 }
 
 enum PublicSharingIPCError: Error, Equatable {
@@ -63,7 +64,7 @@ enum PublicSharingIPCError: Error, Equatable {
 @MainActor final class PublicSharingIPC {
     private(set) var epoch = UUID()
     private(set) var capability: PublicSharingCapability?
-    private var requests: [String: CheckedContinuation<PublicSharingReply, Error>] = [:]
+    private var requests: [String: (continuation: CheckedContinuation<PublicSharingReply, Error>, epoch: UUID)] = [:]
 
     func update(status: [String: Any]) {
         let next = PublicSharingCapability(status: status)
@@ -80,7 +81,7 @@ enum PublicSharingIPCError: Error, Equatable {
         epoch = UUID()
         let pending = requests
         requests.removeAll()
-        for request in pending.values { request.resume(throwing: PublicSharingIPCError.interrupted) }
+        for request in pending.values { request.continuation.resume(throwing: PublicSharingIPCError.interrupted) }
     }
 
     func send(operation: String, mode: PublicSharingMode? = nil, parameters: [String: String] = [:],
@@ -89,6 +90,7 @@ enum PublicSharingIPCError: Error, Equatable {
         guard let capability, mode.map(capability.modes.contains) ?? true else {
             throw PublicSharingIPCError.unavailable
         }
+        let submissionEpoch = epoch
         if ["stop", "revoke", "suspend"].contains(operation) { interruptRequests() }
         let id = UUID().uuidString
         var payload: [String: Any] = parameters
@@ -98,20 +100,20 @@ enum PublicSharingIPCError: Error, Equatable {
         payload["instance"] = capability.instance
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                requests[id] = continuation
+                requests[id] = (continuation, submissionEpoch)
                 let written = write(["action": "public-sharing", "requestId": id, "payload": payload])
                 if !written {
-                    requests.removeValue(forKey: id)?.resume(throwing: PublicSharingIPCError.unavailable)
+                    requests.removeValue(forKey: id)?.continuation.resume(throwing: PublicSharingIPCError.unavailable)
                     return
                 }
                 Task { [weak self] in
                     try? await Task.sleep(for: .seconds(10))
-                    self?.requests.removeValue(forKey: id)?.resume(throwing: PublicSharingIPCError.timeout)
+                    self?.requests.removeValue(forKey: id)?.continuation.resume(throwing: PublicSharingIPCError.timeout)
                 }
             }
         } onCancel: {
             Task { @MainActor in
-                self.requests.removeValue(forKey: id)?.resume(throwing: PublicSharingIPCError.interrupted)
+                self.requests.removeValue(forKey: id)?.continuation.resume(throwing: PublicSharingIPCError.interrupted)
             }
         }
     }
@@ -120,16 +122,17 @@ enum PublicSharingIPCError: Error, Equatable {
         guard let id = message["requestId"] as? String, let request = requests.removeValue(forKey: id) else { return }
         if message["error"] != nil {
             let code = message["code"] as? String
-            request.resume(throwing: code == "stable_endpoint_recovery_required"
+            request.continuation.resume(throwing: code == "stable_endpoint_recovery_required"
                            ? PublicSharingIPCError.stableEndpointRecoveryRequired : PublicSharingIPCError.rejected)
         } else {
             do {
                 let bytes = try JSONSerialization.data(withJSONObject: message)
                 var reply = try JSONDecoder().decode(PublicSharingReply.self, from: bytes)
                 reply.transportEpoch = epoch
-                request.resume(returning: reply)
+                reply.transportSubmissionEpoch = request.epoch
+                request.continuation.resume(returning: reply)
             } catch {
-                request.resume(throwing: PublicSharingIPCError.rejected)
+                request.continuation.resume(throwing: PublicSharingIPCError.rejected)
             }
         }
     }

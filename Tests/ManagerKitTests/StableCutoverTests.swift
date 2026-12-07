@@ -3,6 +3,56 @@ import XCTest
 @testable import ManagerKit
 
 final class StableCutoverTests: XCTestCase {
+    @MainActor func testResetBeforeRevokeSubmissionCannotBorrowReceiptFromNewEpoch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
+        let status: [String: Any] = [
+            "ready": true, "lifecycle": "open", "sharingBridge": ["protocol": 2, "priorityStop": true],
+            "sharing": ["protocol": 2, "priorityStop": true, "ingress": "loopback-tls",
+                "proof": "manager-https-v2", "instance": "same-core", "modes": ["stable"]]
+        ]
+        manager.publicSharingIPC.update(status: status)
+        manager.sharingProof = { _, _, _, _ in throw PublicSharingProofError.invalidChallenge }
+        let staged = try JSONDecoder().decode(PublicSharingReply.self, from: JSONSerialization.data(withJSONObject: [
+            "generation": "fixture", "probeUrl": "https://stable.example.com/proof",
+            "expectedResponse": "fixture", "expiresAt": Date().addingTimeInterval(30).timeIntervalSince1970 * 1000
+        ]))
+        var currentChecks = 0, reset = false
+        var operations: [String] = []
+        var observations: [SharingObservation] = []
+        manager.accountCommandWriter = { command in
+            XCTAssertTrue(reset, "Re-advertisement must precede revoke submission")
+            let payload = command["payload"] as! [String: Any]
+            operations.append(payload["operation"] as! String)
+            let response: [String: Any] = ["event": "sharing-result", "requestId": command["requestId"]!,
+                "state": "off", "proofRequestSeen": true]
+            manager.receive(try! JSONSerialization.data(withJSONObject: response) + Data([10]))
+            return true
+        }
+        defer { manager.accountCommandWriter = nil }
+        do {
+            _ = try await manager.verifySharingCandidate(origin: URL(string: "https://stable.example.com")!,
+                mode: .stable, generation: "fixture", staged: staged,
+                proofObservation: { observations.append($0) }, isCurrent: {
+                    currentChecks += 1
+                    if currentChecks == 3 {
+                        // Queue ahead of the cleanup task, after its outer eligibility check.
+                        Task { @MainActor in
+                            manager.publicSharingIPC.invalidate()
+                            manager.publicSharingIPC.update(status: status)
+                            reset = true
+                        }
+                    }
+                    return true
+                })
+            XCTFail("Failed proof must not commit")
+        } catch PublicSharingProofError.invalidChallenge {}
+        XCTAssertTrue(reset)
+        XCTAssertEqual(operations, ["revoke"])
+        XCTAssertTrue(observations.isEmpty, "The diagnostic must retain its default unknown")
+    }
+
     func testIntentSurvivesLostReplyAndOwnerRestart() throws {
         for (instance, state, generation, retainedNew) in [
             ("old-core", "online", "next", true),

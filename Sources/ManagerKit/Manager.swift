@@ -683,10 +683,11 @@ import LocalAuthentication
                 let cleanup = Task {
                     try await sharingCommand("revoke", parameters: ["generation": generation])
                 }
-                // Revoke advances the IPC epoch. The reply's local receive stamp
-                // excludes a competing Stop even if it runs before this task resumes.
+                // Revoke advances the IPC epoch. Locally stamped submission and
+                // receive epochs exclude resets on either side of that boundary.
                 if case .success(let reply) = await cleanup.result,
                    mode == .stable, !Task.isCancelled, isCurrent(), Date() < proofExpiry,
+                   reply.transportSubmissionEpoch == epoch,
                    publicSharingIPC.epoch == reply.transportEpoch,
                    publicSharingIPC.capability?.instance == capability.instance,
                    let seen = reply.proofRequestSeen {

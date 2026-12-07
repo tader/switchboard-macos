@@ -2,6 +2,19 @@ import Foundation
 import Darwin
 import CoreFoundation
 
+/// Updated on the pipe callback before queueing work to the main actor.
+/// Snapshots describe observed output only, not bytes still inside the child.
+private final class ConnectorOutputProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revision: UInt64 = 0
+    private var pending = 0
+    func begin() { lock.lock(); defer { lock.unlock() }; revision &+= 1; pending += 1 }
+    func end() { lock.lock(); defer { lock.unlock() }; pending -= 1 }
+    func snapshot() -> (UInt64, Bool) {
+        lock.lock(); defer { lock.unlock() }; return (revision, pending != 0)
+    }
+}
+
 @MainActor final class CloudflaredConnector {
     private static let supervise = """
     run_directory=$1
@@ -42,9 +55,15 @@ import CoreFoundation
     private var buffer = Data()
     private var discardingLine = false
     private let routeExpectation: StableRouteExpectation?
-    private(set) var appliedRoute = AppliedRouteSnapshot(serial: 0, result: .unknown)
+    private let outputProgress = ConnectorOutputProgress()
+    private var appliedResult: AppliedRouteMatch = .unknown
+    var appliedRoute: AppliedRouteSnapshot {
+        let (revision, pending) = outputProgress.snapshot()
+        return AppliedRouteSnapshot(serial: revision,
+            result: pending || !buffer.isEmpty || discardingLine ? .unknown : appliedResult)
+    }
     private func applied(_ result: AppliedRouteMatch) {
-        appliedRoute = AppliedRouteSnapshot(serial: appliedRoute.serial &+ 1, result: result)
+        appliedResult = result
     }
     private var ownership = ConnectorOwnership()
     enum RouteStatus: String { case unknown, applied, rejected }
@@ -83,10 +102,15 @@ import CoreFoundation
         process.standardInput = lease
         process.standardOutput = output
         process.standardError = output
+        let progress = outputProgress
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            progress.begin()
             let bytes = handle.availableData
-            if bytes.isEmpty { handle.readabilityHandler = nil; return }
-            Task { @MainActor [weak self] in self?.consume(bytes) }
+            if bytes.isEmpty { handle.readabilityHandler = nil; progress.end(); return }
+            Task { @MainActor [weak self] in
+                self?.consume(bytes)
+                progress.end()
+            }
         }
         process.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in

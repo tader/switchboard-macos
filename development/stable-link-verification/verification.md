@@ -86,11 +86,20 @@ missing comparison fields, absent version, or oversized lines yield unknown.
 Rejected updates retain the last successful observation. Each GET snapshots the
 observation before dispatch and after completion; an intervening/late update
 cannot be credited to that GET.
+Only canonical lowercase ASCII hostname labels can be skipped as nonmatches;
+earlier uppercase, IDNA or otherwise unsupported names yield unknown. Pending
+pipe callbacks and partial/discarded frames also yield unknown at a boundary.
+A thread-safe output revision is advanced before actor queueing, so bytes already
+received cannot leave the previous match visible while consumption is pending.
+These snapshots describe events the helper observed, not bytes still inside the
+child or a historical remote request responder.
 
 A new core may include proofRequestSeen on the existing revoke reply. The Mac
 uses it only for the matching private request, instance, Start, unexpired proof,
-and transport receive epoch. A reset between receiving a reply and resuming its
-waiter therefore remains unknown. Older cores and lost/expired replies stay
+and transport submission/receive epochs. Submission is stamped before revoke
+advances the epoch. A reset after the failure check but before revoke submission,
+or between receiving a reply and resuming its waiter, therefore remains unknown.
+Older cores and lost/expired replies stay
 unknown. This evidence never changes proof verification, commit, retirement, or
 priority Stop. It describes whether the exact challenge selected proof at least
 once during the generation, not which retry or replica returned the terminal
@@ -111,3 +120,12 @@ completed with 110 tests, four skipped, zero failures. The same three optional
 packaged-runtime asset checks and one fixture-window activation check skipped.
 The real-core attribution integration did run and passed. Core ingress, bridge
 and compatibility coverage passed 14 tests; core TypeScript typechecking passed.
+
+Independent review accepted the optional core source and requested conservative
+hostname handling, queued/partial-event snapshots, revoke submission epoch binding,
+and a canonical runtime archive/manifest package. Regression fixtures cover both
+hostname orderings, an event split across a native proof GET, and same-instance
+transport re-advertisement queued before revoke submission with normal retirement.
+Runtime candidates retain the canonical inner archive name; revision labels belong
+on the outer package. Validate and extract them through RuntimeInstaller against
+scratch state, never an existing installation, before requesting a live scope.

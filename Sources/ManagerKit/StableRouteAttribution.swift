@@ -31,6 +31,15 @@ struct StableRouteExpectation {
                 hostname = text
             } else { hostname = "" }
             if hostname.contains("*") { return .unknown }
+            // cloudflared normalizes IDNA/case before matching. Only skip a
+            // literal nonmatch within the canonical ASCII subset we support.
+            if !hostname.isEmpty {
+                guard hostname.utf8.count <= 253,
+                      hostname.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+                          !$0.hasPrefix("xn--") && $0.utf8.count <= 63 && $0.range(of: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                                                       options: .regularExpression) != nil
+                      }) else { return .unknown }
+            }
             if !hostname.isEmpty && hostname != host { continue }
             if let path = rule["path"] {
                 guard let text = path as? String, text.isEmpty else { return .unknown }
