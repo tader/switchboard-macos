@@ -117,6 +117,18 @@ final class StableSetupLifecycleTests: XCTestCase {
         XCTAssertEqual(calls, ["prepare", "stop", "prepare", "stage", "commit"])
         XCTAssertEqual(session.status, "Online")
         XCTAssertNotNil(session.urls)
+        let activeAddress = try XCTUnwrap(session.urls?.web)
+        let reservation = try XCTUnwrap(session.reservation)
+        let cloudflare = SettingsCloudflareFixture(old: reservation, oldZone: zone, destination: zone,
+            caPath: root.appendingPathComponent(".public-sharing/origin-ca.pem").path)
+        let replacement = CloudflareProvider(token: "rotated-management-token") { try await cloudflare.handle($0) }
+        session.removeCredential = { _ in }
+        try await session.saveStableSettings(zone, provider: replacement, expected: reservation, epoch: session.consentEpoch)
+        XCTAssertEqual(session.urls?.web, activeAddress)
+        XCTAssertEqual(session.status, "Online")
+        XCTAssertEqual(calls, ["prepare", "stop", "prepare", "stage", "commit"])
+        XCTAssertEqual(savedToken.value, "connector-fixture")
+        XCTAssertEqual(savedManagement.value, "rotated-management-token")
         let stopped = await session.stop()
         XCTAssertTrue(stopped)
     }

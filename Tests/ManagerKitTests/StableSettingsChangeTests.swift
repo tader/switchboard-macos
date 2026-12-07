@@ -46,6 +46,23 @@ final class StableSettingsChangeTests: XCTestCase {
         XCTAssertTrue(records.isEmpty)
     }
 
+    @MainActor func testReplacementStopsBeforeProvisioningWhenIngressIsUncertain() async throws {
+        let fixture = try SettingsFixture()
+        defer { fixture.close() }
+        fixture.coreState = "suspended"
+        let session = fixture.manager.sharingSession
+        do {
+            try await session.saveStableSettings(fixture.destination, provider: fixture.provider("destination"),
+                                                 expected: fixture.old, epoch: session.consentEpoch)
+            XCTFail("Replacement needs verified shutdown")
+        } catch {
+            XCTAssertEqual(session.reservation, fixture.old)
+            XCTAssertNil(session.settingsChange)
+        }
+        let creates = await fixture.cloudflare.tunnelCreates
+        XCTAssertEqual(creates, 0)
+    }
+
     @MainActor func testReplacementSurvivesFailedReservationWriteAndRelaunchDoesNotAutostart() async throws {
         let fixture = try SettingsFixture()
         defer { fixture.close() }
@@ -145,6 +162,7 @@ final class StableSettingsChangeTests: XCTestCase {
     let destination: CloudflareProvider.Zone
     let cloudflare: SettingsCloudflareFixture
     var commands: [String] = []
+    var coreState = "off"
 
     static let capability: [String: Any] = [
             "ready": true, "lifecycle": "open", "sharingBridge": ["protocol": 2, "priorityStop": true],
@@ -186,7 +204,7 @@ final class StableSettingsChangeTests: XCTestCase {
                   let operation = payload["operation"] as? String,
                   let id = command["requestId"] as? String else { return false }
             commands.append(operation)
-            manager.receive(Data("{\"event\":\"sharing-result\",\"requestId\":\"\(id)\",\"state\":\"off\"}\n".utf8))
+            manager.receive(Data("{\"event\":\"sharing-result\",\"requestId\":\"\(id)\",\"state\":\"\(coreState)\"}\n".utf8))
             return true
         }
     }
@@ -216,7 +234,7 @@ private final class FixtureKeychain: @unchecked Sendable {
     func remove(_ key: String) { lock.withLock { values[key] = nil } }
 }
 
-private actor SettingsCloudflareFixture {
+actor SettingsCloudflareFixture {
     let old: CloudflareProvider.Reservation
     let oldZone: CloudflareProvider.Zone
     let destination: CloudflareProvider.Zone
