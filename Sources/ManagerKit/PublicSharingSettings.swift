@@ -29,6 +29,8 @@ struct PublicSharingSettings: View {
     @State private var copied: String?
 
     private var mode: PublicSharingMode { session.mode }
+    private var canShowStableEdit: Bool { session.canEditStable && session.cleanupOwner == nil }
+    private var canShowStableCleanup: Bool { session.canEditStable && session.cleanupOwner != nil }
     private var reservedURL: URL? {
         guard let origin = session.reservation?.origin else { return nil }
         return try? PublicSharingProof.origin(origin, mode: .stable)
@@ -87,13 +89,16 @@ struct PublicSharingSettings: View {
                             .textSelection(.enabled)
                     }
                     Button(session.settingsChange?.provision != nil && session.cleanupOwner == nil
-                           ? "Resume Stable Link replacement…" : "Edit Cloudflare Settings…") {
-                        stableNotice = nil
-                        editPrompt = true
-                    }
+                           ? "Resume Stable Link replacement…" : "Edit Cloudflare Settings…",
+                           action: showStableEdit)
                     .focusable()
                     .focused($editTriggerFocused)
-                    .disabled(!session.canEditStable || session.cleanupOwner != nil)
+                    .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                        guard canShowStableEdit else { return .ignored }
+                        showStableEdit()
+                        return .handled
+                    }
+                    .disabled(!canShowStableEdit)
                     .sheet(isPresented: $editPrompt, onDismiss: {
                         if session.cleanupOwner != nil { cleanupTriggerFocused = true }
                         else { editTriggerFocused = session.canEditStable }
@@ -104,13 +109,15 @@ struct PublicSharingSettings: View {
                         }
                     }
                     if let owner = session.cleanupOwner {
-                        Button("Finish Stable Link cleanup") {
-                            stableNotice = nil
-                            cleanupPrompt = true
-                        }
+                        Button("Finish Stable Link cleanup", action: showStableCleanup)
                         .focusable()
                         .focused($cleanupTriggerFocused)
-                        .disabled(!session.canEditStable)
+                        .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                            guard canShowStableCleanup else { return .ignored }
+                            showStableCleanup()
+                            return .handled
+                        }
+                        .disabled(!canShowStableCleanup)
                         .sheet(isPresented: $cleanupPrompt, onDismiss: {
                             if session.cleanupOwner == nil { editTriggerFocused = true }
                             else { cleanupTriggerFocused = true }
@@ -211,6 +218,16 @@ struct PublicSharingSettings: View {
         } message: {
             Text("Switchboard stops the current link before switching. The selected mode stays off until you start it. \(destination.map { session.autostart($0) } == true ? "Automatic start is saved for the selected mode." : "")")
         }
+    }
+
+    private func showStableEdit() {
+        stableNotice = nil
+        editPrompt = true
+    }
+
+    private func showStableCleanup() {
+        stableNotice = nil
+        cleanupPrompt = true
     }
 
     private func showStableRotation() {

@@ -54,6 +54,19 @@ final class StableRotationFocusTests: XCTestCase {
     }
 
     @MainActor func testKeyboardFocusEntersOnCancelAndReturnsAfterEscape() async throws {
+        try await exerciseStableSheet(triggerName: "Regenerate Stable Link…", verifyRegenerationForm: true)
+    }
+
+    @MainActor func testEditReopensWithSpaceAndReturnAfterEscape() async throws {
+        try await exerciseStableSheet(triggerName: "Edit Cloudflare Settings…")
+    }
+
+    @MainActor func testCleanupReopensWithSpaceAndReturnAfterEscape() async throws {
+        try await exerciseStableSheet(triggerName: "Finish Stable Link cleanup", pendingCleanup: true)
+    }
+
+    @MainActor private func exerciseStableSheet(triggerName: String, pendingCleanup: Bool = false,
+                                               verifyRegenerationForm: Bool = false) async throws {
         try XCTSkipUnless(AXIsProcessTrusted(),
                           "Session blocker: the fixture process lacks macOS Accessibility trust.")
         let app = NSApplication.shared
@@ -64,6 +77,9 @@ final class StableRotationFocusTests: XCTestCase {
         let reservation = CloudflareProvider.Reservation(zone: "", account: "", tunnel: "", dnsRecord: "",
             origin: "https://stable.example.com", ingress: "https://127.0.0.1:1234")
         try JSONEncoder().encode(reservation).write(to: storage.appendingPathComponent("stable.json"))
+        if pendingCleanup {
+            try StableSettingsChange(previous: reservation, version: UUID(), provision: nil, probe: nil).save(in: storage)
+        }
         let manager = Manager(settingsURL: root.appendingPathComponent("settings.json"))
         manager.settings.dataPath = root.path
         manager.publicSharingIPC.update(status: [
@@ -121,7 +137,6 @@ final class StableRotationFocusTests: XCTestCase {
         try XCTSkipUnless(app.isActive && window.isKeyWindow,
                           "Session blocker: the fixture app did not activate and obtain a key window. Unlock the macOS session and rerun.")
 
-        let triggerName = "Regenerate Stable Link…"
         for openingKey in [nil, (" ", UInt16(49)), ("\r", UInt16(36))] {
             if let openingKey {
                 for _ in 0..<12 {
@@ -152,34 +167,36 @@ final class StableRotationFocusTests: XCTestCase {
             let sheet = try XCTUnwrap(window.attachedSheet)
             XCTAssertTrue(sheet.isKeyWindow)
             try await Task.sleep(for: .milliseconds(350))
-            let initial = await focusedLabel()
-            XCTAssertEqual(initial, "Cancel")
-            let token = await control(named: "Cloudflare API token")
-            XCTAssertEqual(token?.subrole, kAXSecureTextFieldSubrole as String)
-            let regenerate = await control(named: "Regenerate Stable Link")
-            XCTAssertEqual(regenerate?.enabled, false)
-            try press("\t", keyCode: 48, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            let tokenFocus = await focusedLabel()
-            XCTAssertEqual(tokenFocus, "Cloudflare API token")
-            try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            let backToCancel = await focusedLabel()
-            XCTAssertEqual(backToCancel, "Cancel")
-            try press("\t", keyCode: 48, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            try press("x", keyCode: 7, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            let enabled = await control(named: "Regenerate Stable Link")
-            XCTAssertEqual(enabled?.enabled, true)
-            try press("\t", keyCode: 48, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            let confirmFocus = await focusedLabel()
-            XCTAssertEqual(confirmFocus, "Regenerate Stable Link")
-            try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
-            try await Task.sleep(for: .milliseconds(100))
-            let backToToken = await focusedLabel()
-            XCTAssertEqual(backToToken, "Cloudflare API token")
+            if verifyRegenerationForm {
+                let initial = await focusedLabel()
+                XCTAssertEqual(initial, "Cancel")
+                let token = await control(named: "Cloudflare API token")
+                XCTAssertEqual(token?.subrole, kAXSecureTextFieldSubrole as String)
+                let regenerate = await control(named: "Regenerate Stable Link")
+                XCTAssertEqual(regenerate?.enabled, false)
+                try press("\t", keyCode: 48, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                let tokenFocus = await focusedLabel()
+                XCTAssertEqual(tokenFocus, "Cloudflare API token")
+                try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                let backToCancel = await focusedLabel()
+                XCTAssertEqual(backToCancel, "Cancel")
+                try press("\t", keyCode: 48, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                try press("x", keyCode: 7, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                let enabled = await control(named: "Regenerate Stable Link")
+                XCTAssertEqual(enabled?.enabled, true)
+                try press("\t", keyCode: 48, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                let confirmFocus = await focusedLabel()
+                XCTAssertEqual(confirmFocus, "Regenerate Stable Link")
+                try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
+                try await Task.sleep(for: .milliseconds(100))
+                let backToToken = await focusedLabel()
+                XCTAssertEqual(backToToken, "Cloudflare API token")
+            }
             try press("\u{1b}", keyCode: 53, in: sheet)
             try await Task.sleep(for: .milliseconds(400))
             XCTAssertNil(window.attachedSheet)
