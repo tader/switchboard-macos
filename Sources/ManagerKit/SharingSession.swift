@@ -2,6 +2,21 @@ import Combine
 import CryptoKit
 import Foundation
 
+enum SharingVerificationPhase: String { case startup, proof, commit, discovery }
+enum SharingStartupError: Error { case connectorExited }
+
+@MainActor private final class SharingStartupDiagnostic {
+    var phase: SharingVerificationPhase = .startup
+    var finished = false
+    private var recorded = false
+
+    func record(_ error: Error, manager: Manager, connector: CloudflaredConnector?) {
+        guard !finished, !recorded else { return }
+        recorded = true
+        manager.logStableSharingFailure(error, phase: phase, connector: connector)
+    }
+}
+
 @MainActor final class SharingSession: ObservableObject {
     @Published private(set) var mode: PublicSharingMode = .instant
     @Published private(set) var urls: PublicSharingReply.URLs?
@@ -16,6 +31,7 @@ import Foundation
     private weak var manager: Manager?
     private var child: CloudflaredConnector?
     private var operation: Task<Void, Never>?
+    private var startupDiagnostic: SharingStartupDiagnostic?
     private var health: Task<Void, Never>?
     private var attempt = UUID()
     private var unconfirmedRetirement = false
@@ -314,6 +330,8 @@ import Foundation
         let instance = manager.publicSharingIPC.capability?.instance
         let provider = provider?.fenced { try self.checkConsent(consent, instance) }
         let selected = mode
+        let diagnostic = selected == .stable ? SharingStartupDiagnostic() : nil
+        startupDiagnostic = diagnostic
         let current = UUID()
         attempt = current
         busy = true
@@ -438,11 +456,13 @@ import Foundation
                 let staged = try await manager.sharingCommand("stage", parameters: ["generation": generation, "origin": origin.absoluteString])
                 try checkConsent(consent, instance)
                 status = "Checking public access…"
-                let verified = try await manager.verifySharingCandidate(origin: origin, mode: selected, generation: generation, staged: staged) {
+                let verified = try await manager.verifySharingCandidate(origin: origin, mode: selected, generation: generation, staged: staged,
+                    phaseChanged: { diagnostic?.phase = $0 }) {
                     self.policy.enabled && self.policy.epoch == consent && self.attempt == current && self.child === owned && owned.isRunning && !owned.invalidAnnouncement
                 }
                 try checkConsent(consent, instance)
                 guard attempt == current, !Task.isCancelled else { return }
+                diagnostic?.finished = true
                 activeGeneration = generation
                 urls = verified
                 status = "Online"
@@ -450,7 +470,7 @@ import Foundation
                 monitor(owned: owned, origin: origin, mode: selected, generation: generation, attempt: current)
             } catch {
                 guard attempt == current else { return }
-                if selected == .stable { manager.logStableSharingFailure(error, connector: child) }
+                diagnostic?.record(error, manager: manager, connector: child)
                 operation = nil
                 let message = (error as? PublicSharingIPCError) == .stableEndpointRecoveryRequired
                     ? "Stable Link needs local recovery of its saved endpoint or certificate before it can start."
@@ -518,6 +538,7 @@ import Foundation
 
     @discardableResult func stop() async -> Bool {
         guard let manager else { return false }
+        startupDiagnostic?.finished = true
         let stopped = UUID()
         attempt = stopped
         operation?.cancel(); operation = nil
@@ -575,6 +596,10 @@ import Foundation
         child = owned
         owned.onExit = { [weak self, weak owned] in
             guard let self, let owned, self.child === owned, self.attempt == current else { return }
+            // Capture before stop replaces the attempt and cancels the startup task.
+            if let manager = self.manager {
+                self.startupDiagnostic?.record(SharingStartupError.connectorExited, manager: manager, connector: owned)
+            }
             Task { _ = await self.stop(); self.failure = "The Cloudflare helper exited." }
         }
     }

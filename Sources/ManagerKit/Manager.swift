@@ -537,7 +537,7 @@ import LocalAuthentication
         writeOperationalLog(event)
     }
 
-    func logStableSharingFailure(_ error: Error, connector: CloudflaredConnector?) {
+    func logStableSharingFailure(_ error: Error, phase: SharingVerificationPhase, connector: CloudflaredConnector?) {
         let reason: String
         switch error {
         case PublicSharingProofError.httpStatus(let status) where (100...599).contains(status): reason = "http-\(status)"
@@ -545,10 +545,11 @@ import LocalAuthentication
         case PublicSharingProofError.invalidResponse: reason = "invalid-response"
         case PublicSharingProofError.responseTooLarge: reason = "response-too-large"
         case PublicSharingProofError.discoveryMismatch: reason = "discovery-mismatch"
+        case SharingStartupError.connectorExited: reason = "connector-exited"
         case is URLError: reason = "network"
         default: reason = "startup"
         }
-        writeOperationalLog("stable-sharing-failed reason=\(reason) connector=\(connector?.isRunning == true ? "running" : "stopped") registered=\(connector?.registered == true) route=\(connector?.routeStatus.rawValue ?? "unknown")")
+        writeOperationalLog("stable-sharing-failed phase=\(phase.rawValue) reason=\(reason) connector=\(connector?.isRunning == true ? "running" : "stopped") registered=\(connector?.registered == true) route=\(connector?.routeStatus.rawValue ?? "unknown")")
     }
 
     private func writeOperationalLog(_ event: String) {
@@ -620,7 +621,8 @@ import LocalAuthentication
 
     func verifySharingCandidate(origin: URL, mode: PublicSharingMode, generation: String,
                                 staged: PublicSharingReply, revokeOnFailure: Bool = true,
-                                willCommit: () throws -> Void = {}, didCommit: () throws -> Void = {}, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
+                                willCommit: () throws -> Void = {}, didCommit: () throws -> Void = {},
+                                phaseChanged: (SharingVerificationPhase) -> Void = { _ in }, isCurrent: () -> Bool) async throws -> PublicSharingReply.URLs {
         guard try PublicSharingProof.origin(origin.absoluteString, mode: mode) == origin,
               staged.generation == generation, let probe = staged.probeUrl,
               let expected = staged.expectedResponse, let expiresAt = staged.expiresAt,
@@ -638,6 +640,7 @@ import LocalAuthentication
             try checkCurrent()
             let proofExpiry = Date(timeIntervalSince1970: expiresAt / 1000)
             let deadline = min(proofExpiry, Date().addingTimeInterval(45))
+            phaseChanged(.proof)
             while true {
                 do {
                     try await sharingProof(origin, probe, expected, deadline)
@@ -650,6 +653,7 @@ import LocalAuthentication
                 }
             }
             try checkCurrent()
+            phaseChanged(.commit)
             try willCommit()
             let committed = try await sharingCommand("commit", parameters: ["generation": generation, "proof": expected])
             try checkCurrent()
@@ -660,6 +664,7 @@ import LocalAuthentication
                 throw PublicSharingProofError.discoveryMismatch
             }
             try didCommit()
+            phaseChanged(.discovery)
             try await sharingDiscovery(origin)
             try checkCurrent()
             return urls
