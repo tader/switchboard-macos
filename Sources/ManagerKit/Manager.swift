@@ -64,6 +64,68 @@ import LocalAuthentication
         default: phase
         }
     }
+    private var ownerConsoleSupported = false
+    private var ownerConsoleRequest: String?
+    private var ownerConsoleWindow: OwnerConsoleWindow?
+    public var canOpenOwnerConsole: Bool { canOpenBrowser && ownerConsoleSupported }
+
+    public func openOwnerConsole() {
+        guard canOpenOwnerConsole else { return }
+        if let ownerConsoleWindow { ownerConsoleWindow.bringForward(); return }
+        guard ownerConsoleRequest == nil else { return }
+        let request = UUID().uuidString
+        ownerConsoleRequest = request
+        guard writeCommand(["action": "openOwnerConsole", "requestId": request]) else {
+            ownerConsoleRequest = nil
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.ownerConsoleRequest == request else { return }
+            self.ownerConsoleRequest = nil
+            self.error = "The private console did not open. Try again."
+            self.onChange?()
+        }
+    }
+
+    private func receiveOwnerConsole(_ message: [String: Any]) {
+        guard message["action"] as? String == "openOwnerConsole",
+              let request = message["requestId"] as? String else { return }
+        let windowID = message["windowId"] as? String
+        guard ownerConsoleRequest == request else {
+            if let windowID { closeOwnerConsoleLease(windowID) }
+            return
+        }
+        ownerConsoleRequest = nil
+        guard canOpenOwnerConsole, let windowID,
+              let origin = message["origin"] as? String, let challenge = message["challenge"] as? String,
+              let milliseconds = message["expiresAt"] as? Double,
+              let bootstrap = OwnerConsoleBootstrap(windowID: windowID, origin: origin, challenge: challenge,
+                                                    expiresAt: Date(timeIntervalSince1970: milliseconds / 1000)) else {
+            if let windowID { closeOwnerConsoleLease(windowID) }
+            error = "The private console could not open. Try again."
+            return
+        }
+        let window = OwnerConsoleWindow(bootstrap: bootstrap) { [weak self] windowID in
+            self?.ownerConsoleWindow = nil
+            self?.closeOwnerConsoleLease(windowID)
+        }
+        ownerConsoleWindow = window
+        window.show()
+    }
+
+    private func closeOwnerConsoleLease(_ windowID: String) {
+        send(["action": "closeOwnerConsole", "requestId": UUID().uuidString, "windowId": windowID])
+    }
+
+    private func invalidateOwnerConsole() {
+        ownerConsoleSupported = false
+        ownerConsoleRequest = nil
+        let window = ownerConsoleWindow
+        ownerConsoleWindow = nil
+        window?.close()
+    }
+
     public var canOpenBrowser: Bool { phase == "Running" && hasCurrentStatus && administratorReady }
     public var connectionSignInCount: Int { canOpenBrowser ? max(0, attention) : 0 }
     public var connectionSignInDescription: String {
@@ -76,6 +138,7 @@ import LocalAuthentication
         else { start() }
     }
     func invalidateStatus() {
+        invalidateOwnerConsole()
         publicSharingIPC.invalidate()
         sharingSession.capabilityLost()
         hasCurrentStatus = false; attention = 0; administratorReady = false; lastStatusAt = nil
@@ -505,6 +568,7 @@ import LocalAuthentication
             Task { @MainActor [weak self] in
                 guard let self, self.serverSession == session, self.input != nil else { return }
                 if data.isEmpty {
+                    self.invalidateOwnerConsole()
                     self.publicSharingIPC.invalidate()
                     self.sharingSession.ownerLost()
                 } else {
@@ -515,6 +579,7 @@ import LocalAuthentication
         process.terminationHandler = { [weak self] _ in Task { @MainActor [weak self] in
             guard let self, self.serverSession == session else { return }
             self.poll?.invalidate(); self.poll = nil; self.input = nil
+            self.invalidateOwnerConsole()
             self.publicSharingIPC.invalidate()
             self.sharingSession.ownerLost()
             self.startupRuntime = nil
@@ -557,9 +622,11 @@ import LocalAuthentication
                     }
                 }
                 invalidateStatus(); phase = "Running"; working = false
+                ownerConsoleSupported = m["ownerConsoleV1"] as? Bool == true
                 accountCapabilities = m["accountCapabilities"] as? [String] ?? []
                 if wantsRecovery { loadRecoveryAccounts() }
                 if let url = m["setupUrl"] as? String, !setupOpened, let target = URL(string: url), target.scheme == "http", target.host == URL(string: settings.appURL)?.host, target.port == settings.port, target.path == "/invite", target.user == nil, target.password == nil, target.fragment?.isEmpty == false { setupOpened = true; setupURL = target; NSWorkspace.shared.open(target) }
+            case "owner-console-result": receiveOwnerConsole(m)
             case "sharing-result": publicSharingIPC.receive(m)
             case "account-result": receiveAccountResult(m)
             case "status":
@@ -571,6 +638,8 @@ import LocalAuthentication
                 if let previousInstance, let instance = publicSharingIPC.capability?.instance,
                    instance != previousInstance { sharingSession.ownerLost() }
                 sharingSession.updateReadiness()
+                if ready && m["ownerConsoleV1"] as? Bool == true { ownerConsoleSupported = true }
+                else { invalidateOwnerConsole() }
                 hasCurrentStatus = true; lastStatusAt = Date()
                 administratorReady = ready; if administratorReady { setupURL = nil }
                 paired = m["paired"] as? Bool == true; attention = count; eligible = m["eligible"] as? Bool == true
@@ -666,7 +735,7 @@ import LocalAuthentication
         guard let input, let bytes = try? JSONSerialization.data(withJSONObject: value) else { return false }
         do { try input.write(contentsOf: bytes + Data([10])); return true } catch { invalidateStatus(); self.error = "The local manager disconnected."; onChange?(); return false }
     }
-    public func stop() { publicSharingIPC.invalidate(); sharingSession.ownerStopping(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
+    public func stop() { invalidateOwnerConsole(); publicSharingIPC.invalidate(); sharingSession.ownerStopping(); resetAccountSession(); if isRunning { working = true; phase = "Stopping…"; send(["action": "quit"]); onChange?() } else if isInstalling { cancelInstall() } else { onStopped?() } }
     /// Defer Sparkle's relaunch until owned processes and any install cleanup have finished.
     public func prepareForAppUpdate(_ completion: @escaping () -> Void) -> Bool {
         if !sharingSession.canStop && !experimentalPolicy.shutdownPending && !experimentalPolicy.record.shutdownPending {

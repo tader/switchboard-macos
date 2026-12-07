@@ -70,6 +70,7 @@ import AppKit
         }
         if manager.connectionSignInCount > 0 { item("Sign in to connections (\(manager.connectionSignInCount))", #selector(connections)) }
         item("Open Switchboard", #selector(openBrowser), enabled: manager.canOpenBrowser)
+        if manager.canOpenOwnerConsole { item("Open Private Console…", #selector(openOwnerConsole)) }
         item("Settings…", #selector(settings), key: ",")
         refreshMenu(menu)
         menu.addItem(.separator())
@@ -82,6 +83,7 @@ import AppKit
     public func showMenu() {
         statusItem.menu = makeMenu(); statusItem.button?.performClick(nil); statusItem.menu = nil
     }
+    @objc private func openOwnerConsole() { manager.openOwnerConsole() }
     @objc private func openBrowser() { manager.open() }
     @objc private func connections() { manager.openConnections() }
     @objc private func publicSharing() {
