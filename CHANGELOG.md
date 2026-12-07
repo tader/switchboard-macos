@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.3](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.2...switchboard-macos-v0.9.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* make macOS public sharing URLs clickable ([9355f3c](https://github.com/tader/switchboard-macos/commit/9355f3cd357872a39181ec805492a260044df5cb))
+
 ## [0.9.2](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.1...switchboard-macos-v0.9.2) (2026-12-04)
 
 
