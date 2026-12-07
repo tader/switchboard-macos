@@ -37,6 +37,13 @@ import XCTest
                     let rules = try XCTUnwrap(config["ingress"] as? [[String: Any]])
                     XCTAssertEqual(rules.compactMap { $0["hostname"] as? String }, [URL(string: retained.origin)?.host].compactMap { $0 })
                     result = ["version": 1]
+                case "GET" where url.lastPathComponent == "configurations":
+                    let ca = root.appendingPathComponent("origin-ca.pem")
+                    let rules: [[String: Any]] = try [old, replacement].map { route in
+                        ["hostname": try XCTUnwrap(URL(string: route.origin)?.host), "service": route.ingress,
+                         "originRequest": ["originServerName": SharingIdentity.serverName, "caPool": ca.path]]
+                    }
+                    result = ["config": ["ingress": rules + [["service": "http_status:404"]]]]
                 case "GET":
                     XCTAssertTrue(url.absoluteString.contains("name=" + retiredHost))
                     result = [["name": retiredHost, "id": retired.dnsRecord,
@@ -68,7 +75,7 @@ import XCTest
                 from: Data(contentsOf: root.appendingPathComponent("stable.json")))
             XCTAssertEqual(saved, retained)
             let calls = await ledger.calls
-            let pass = ["PUT", "GET", "DELETE"]
+            let pass = ["GET", "PUT", "GET", "DELETE"]
             XCTAssertEqual(calls, committed ? pass + pass : pass)
         }
     }

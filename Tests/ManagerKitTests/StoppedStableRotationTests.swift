@@ -39,20 +39,26 @@ final class StoppedStableRotationTests: XCTestCase {
         XCTAssertFalse(session.autostart(.stable))
         await session.select(.stable)
         XCTAssertTrue(session.canRotateStable)
+        let config = TestTunnelConfig(old: old, caPath: storage.appendingPathComponent("origin-ca.pem").path)
         let provider = CloudflareProvider(token: "fixture") { request in
             let url = try XCTUnwrap(request.url)
             let result: Any
             switch (request.httpMethod, url.lastPathComponent) {
             case ("GET", old.zone):
                 result = ["account": ["id": old.account], "id": old.zone, "name": "example.com", "status": "active"]
-            case ("PUT", "configurations"): result = ["version": 1]
+            case ("GET", "configurations"): result = try JSONSerialization.jsonObject(with: Data(await config.read()))
+            case ("PUT", "configurations"):
+                await config.write(Array(try XCTUnwrap(request.httpBody)))
+                result = ["version": 1]
             case ("GET", "dns_records"):
                 result = (url.query?.contains("old.example.com") == true)
                     ? [["id": old.dnsRecord, "name": "old.example.com", "type": "CNAME",
                         "content": old.tunnel + ".cfargotunnel.com"]] : []
             case ("POST", "dns_records"):
-                result = ["id": String(repeating: "d", count: 32), "name": "fixture",
-                          "type": "CNAME", "content": old.tunnel + ".cfargotunnel.com"]
+                let body = try XCTUnwrap(request.httpBody)
+                var record = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                record["id"] = String(repeating: "d", count: 32)
+                result = record
             case ("DELETE", old.dnsRecord): result = ["id": old.dnsRecord]
             default: throw URLError(.badURL)
             }
@@ -100,4 +106,19 @@ final class StoppedStableRotationTests: XCTestCase {
         XCTAssertEqual(session.status, "Off")
         XCTAssertEqual(session.reservation, replacement)
     }
+}
+
+private actor TestTunnelConfig {
+    var data: [UInt8]
+
+    init(old: CloudflareProvider.Reservation, caPath: String) {
+        data = Array((try? JSONSerialization.data(withJSONObject: ["config": ["ingress": [
+            ["hostname": URL(string: old.origin)?.host ?? "", "service": old.ingress,
+             "originRequest": ["originServerName": SharingIdentity.serverName, "caPool": caPath]],
+            ["service": "http_status:404"]
+        ]]])) ?? Data())
+    }
+
+    func read() -> [UInt8] { data }
+    func write(_ data: [UInt8]) { self.data = data }
 }

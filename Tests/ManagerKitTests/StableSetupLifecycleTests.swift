@@ -35,6 +35,9 @@ final class StableSetupLifecycleTests: XCTestCase {
         let savedToken = TokenBox()
         session.saveConnector = { value, _ in savedToken.value = value }
         session.readConnector = { _ in savedToken.value }
+        let savedManagement = TokenBox()
+        session.saveManagement = { value, _ in savedManagement.value = value }
+        session.readManagement = { _ in savedManagement.value }
         session.installHelper = { _ in helper }
         manager.sharingProof = { _, _, _, _ in }
         manager.sharingDiscovery = { _ in }
@@ -85,7 +88,10 @@ final class StableSetupLifecycleTests: XCTestCase {
             case ("PUT", "configurations"): result = ["version": 1]
             case ("GET", "token"): result = "connector-fixture"
             case ("POST", "dns_records"):
-                result = ["id": String(repeating: "c", count: 32), "name": "fixture", "type": "CNAME", "content": "fixture"]
+                let body = try XCTUnwrap(request.httpBody)
+                var record = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                record["id"] = String(repeating: "c", count: 32)
+                result = record
             default: throw URLError(.badURL)
             }
             return (try JSONSerialization.data(withJSONObject: ["success": true, "result": result]),
@@ -100,6 +106,8 @@ final class StableSetupLifecycleTests: XCTestCase {
         XCTAssertEqual(session.status, "Ready to start")
         XCTAssertNil(session.urls)
         XCTAssertTrue(session.canStart)
+        XCTAssertEqual(savedManagement.value, "fixture")
+        XCTAssertEqual(savedToken.value, "connector-fixture")
 
         session.start()
         for _ in 0..<100 {
@@ -109,6 +117,18 @@ final class StableSetupLifecycleTests: XCTestCase {
         XCTAssertEqual(calls, ["prepare", "stop", "prepare", "stage", "commit"])
         XCTAssertEqual(session.status, "Online")
         XCTAssertNotNil(session.urls)
+        let activeAddress = try XCTUnwrap(session.urls?.web)
+        let reservation = try XCTUnwrap(session.reservation)
+        let cloudflare = SettingsCloudflareFixture(old: reservation, oldZone: zone, destination: zone,
+            caPath: root.appendingPathComponent(".public-sharing/origin-ca.pem").path)
+        let replacement = CloudflareProvider(token: "rotated-management-token") { try await cloudflare.handle($0) }
+        session.removeCredential = { _ in }
+        try await session.saveStableSettings(zone, provider: replacement, expected: reservation, epoch: session.consentEpoch)
+        XCTAssertEqual(session.urls?.web, activeAddress)
+        XCTAssertEqual(session.status, "Online")
+        XCTAssertEqual(calls, ["prepare", "stop", "prepare", "stage", "commit"])
+        XCTAssertEqual(savedToken.value, "connector-fixture")
+        XCTAssertEqual(savedManagement.value, "rotated-management-token")
         let stopped = await session.stop()
         XCTAssertTrue(stopped)
     }

@@ -8,16 +8,29 @@ struct PublicSharingSettings: View {
     @State private var switchPrompt = false
     @State private var regeneratePrompt = false
     @State private var stableRotationPrompt = false
+    @State private var restoreRotationFocus = false
+    @State private var editPrompt = false
+    @State private var cleanupPrompt = false
+    @State private var stableNotice: String?
+    @FocusState private var editTriggerFocused: Bool
+    @FocusState private var cleanupTriggerFocused: Bool
     @FocusState private var rotationTriggerFocused: Bool
     @State private var account = ""
     @State private var zone = ""
     @State private var token = ""
-    @State private var plan: CloudflareProvider.Zone?
+    private struct SetupPlan {
+        let zone: CloudflareProvider.Zone
+        let token: String
+        let epoch: UUID
+    }
+    @State private var plan: SetupPlan?
     @State private var verifying = false
     @State private var setupFailure: String?
     @State private var copied: String?
 
     private var mode: PublicSharingMode { session.mode }
+    private var canShowStableEdit: Bool { session.canEditStable && session.cleanupOwner == nil }
+    private var canShowStableCleanup: Bool { session.canEditStable && session.cleanupOwner != nil }
     private var reservedURL: URL? {
         guard let origin = session.reservation?.origin else { return nil }
         return try? PublicSharingProof.origin(origin, mode: .stable)
@@ -75,7 +88,44 @@ struct PublicSharingSettings: View {
                         Text("Reserved hostname: \(URL(string: saved.origin)?.host ?? saved.origin)")
                             .textSelection(.enabled)
                     }
-                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link",
+                    Button(session.settingsChange?.provision != nil && session.cleanupOwner == nil
+                           ? "Resume Stable Link replacement…" : "Edit Cloudflare Settings…",
+                           action: showStableEdit)
+                    .focusable()
+                    .focused($editTriggerFocused)
+                    .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                        guard canShowStableEdit else { return .ignored }
+                        showStableEdit()
+                        return .handled
+                    }
+                    .disabled(!canShowStableEdit)
+                    .sheet(isPresented: $editPrompt, onDismiss: {
+                        if session.cleanupOwner != nil { cleanupTriggerFocused = true }
+                        else { editTriggerFocused = session.canEditStable }
+                    }) {
+                        StableCloudflareEditor(session: session, saved: saved) { message in
+                            stableNotice = message
+                            if let message { announceSharing(message) }
+                        }
+                    }
+                    if let owner = session.cleanupOwner {
+                        Button("Finish Stable Link cleanup", action: showStableCleanup)
+                        .focusable()
+                        .focused($cleanupTriggerFocused)
+                        .onKeyPress(keys: [.space, .return], phases: .down) { _ in
+                            guard canShowStableCleanup else { return .ignored }
+                            showStableCleanup()
+                            return .handled
+                        }
+                        .disabled(!canShowStableCleanup)
+                        .sheet(isPresented: $cleanupPrompt, onDismiss: {
+                            if session.cleanupOwner == nil { editTriggerFocused = true }
+                            else { cleanupTriggerFocused = true }
+                        }) {
+                            StableSettingsCleanup(session: session, owner: owner)
+                        }
+                    }
+                    Button(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link…",
                            action: showStableRotation)
                     .focusable()
                     .focused($rotationTriggerFocused)
@@ -86,27 +136,13 @@ struct PublicSharingSettings: View {
                     }
                     .disabled(!session.canRotateStable)
                     .sheet(isPresented: $stableRotationPrompt, onDismiss: {
+                        restoreRotationFocus = !session.canRotateStable
                         rotationTriggerFocused = session.canRotateStable
                     }) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(session.stableCleanupPending ? "Finish Stable Link cleanup" : "Regenerate Stable Link")
-                                .font(.headline)
-                            if !session.stableCleanupPending {
-                                Text("Switchboard reserves a replacement hostname and retires the old route. Update any bookmarks or clients that use the old hostname.")
-                            }
-                            StableRotationControls(
-                                confirmTitle: session.stableCleanupPending ? "Finish cleanup" : "Regenerate",
-                                cancel: { stableRotationPrompt = false },
-                                confirm: { token in
-                                    session.rotateStable(provider: CloudflareProvider(token: token))
-                                    stableRotationPrompt = false
-                                }
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(24)
-                        .frame(width: 420)
+                        StableRegenerationSheet(session: session, saved: saved)
                     }
+                    if let stableNotice { Text(stableNotice).font(.callout) }
+
                 } else {
                     stableSetup
                 }
@@ -156,8 +192,17 @@ struct PublicSharingSettings: View {
                 if let copied, copied != "Stable Link" { Text("Copied \(copied)").font(.callout) }
             }
         }
-        .onChange(of: mode) { _, _ in plan = nil; token = ""; copied = nil }
+        .onChange(of: mode) { _, _ in plan = nil; token = ""; copied = nil; stableNotice = nil; restoreRotationFocus = false }
         .onChange(of: session.status) { _, _ in copied = nil }
+        .onChange(of: session.failure) { _, failure in
+            if let failure { announceSharing(failure) }
+        }
+        .onChange(of: session.canRotateStable) { _, canRotate in
+            if restoreRotationFocus && canRotate {
+                rotationTriggerFocused = true
+                restoreRotationFocus = false
+            }
+        }
         .onChange(of: reservedURL) { _, _ in
             if copied == "Stable Link" { copied = nil }
         }
@@ -175,7 +220,18 @@ struct PublicSharingSettings: View {
         }
     }
 
+    private func showStableEdit() {
+        stableNotice = nil
+        editPrompt = true
+    }
+
+    private func showStableCleanup() {
+        stableNotice = nil
+        cleanupPrompt = true
+    }
+
     private func showStableRotation() {
+        stableNotice = nil
         rotationTriggerFocused = false
         stableRotationPrompt = true
     }
@@ -186,37 +242,49 @@ struct PublicSharingSettings: View {
             TextField("Zone ID", text: $zone)
             SecureField("Cloudflare API token", text: $token)
                 .accessibilityIdentifier("public-sharing-setup-token")
-            Text("Use a token with Cloudflare Tunnel Edit for this account and DNS Edit for this zone.")
+            Text("Use a token with Cloudflare Tunnel Edit for this account and DNS Edit for this zone. Switchboard saves it in this Mac’s Keychain.")
                 .font(.callout)
             if let setupFailure { Text(setupFailure).foregroundStyle(.secondary) }
             Button(verifying ? "Checking domain…" : "Verify domain") {
                 verifying = true
                 setupFailure = nil
                 let provider = CloudflareProvider(token: token)
-                let account = account, zone = zone
+                let account = account.lowercased(), zone = zone.lowercased()
+                let submittedToken = token
                 let epoch = session.consentEpoch
                 Task {
                     defer { verifying = false }
                     do {
-                        let verified = try await provider.verify(account: account, zone: zone)
-                        guard session.consentEnabled, session.consentEpoch == epoch else { return }
-                        plan = verified
+                        let verified = try await session.verifyStableDraft(account: account, zone: zone, provider: provider,
+                                                                           expected: nil, epoch: epoch)
+                        guard self.account.lowercased() == account, self.zone.lowercased() == zone,
+                              token == submittedToken, session.consentEnabled, session.consentEpoch == epoch else { return }
+                        plan = SetupPlan(zone: verified, token: submittedToken, epoch: epoch)
                     }
                     catch { setupFailure = error.localizedDescription }
                 }
             }
             .disabled(verifying || session.busy || token.isEmpty)
+            .onChange(of: account) { _, _ in plan = nil }
+            .onChange(of: zone) { _, _ in plan = nil }
+            .onChange(of: token) { _, _ in plan = nil }
+            .onChange(of: session.consentEpoch) { _, _ in plan = nil; token = "" }
             .confirmationDialog("Create a Stable Link?", isPresented: Binding(
                 get: { plan != nil }, set: { if !$0 { plan = nil } }
             ), presenting: plan) { plan in
                 Button("Confirm domain") {
-                    session.provision(plan, provider: CloudflareProvider(token: token))
+                    guard session.consentEpoch == plan.epoch, session.consentEnabled, token == plan.token,
+                          account.lowercased() == plan.zone.account, zone.lowercased() == plan.zone.id else {
+                        self.plan = nil
+                        return
+                    }
+                    session.provision(plan.zone, provider: CloudflareProvider(token: plan.token))
                     token = ""
                     self.plan = nil
                 }
                 Button("Cancel", role: .cancel) { self.plan = nil }
             } message: { plan in
-                Text("Switchboard will create a tunnel and DNS record in \(plan.domain).")
+                Text("Switchboard will create a tunnel and DNS record in \(plan.zone.domain).")
             }
         }
     }
@@ -280,6 +348,8 @@ struct PublicSharingSettings: View {
 /// Keep the entire form in one AppKit key-view loop.
 struct StableRotationControls: NSViewRepresentable {
     let confirmTitle: String
+    var requiresToken = true
+    var enabled = true
     let cancel: () -> Void
     let confirm: (String) -> Void
 
@@ -289,6 +359,7 @@ struct StableRotationControls: NSViewRepresentable {
         form.cancel = cancel
         form.confirm = confirm
         form.confirmButton.title = confirmTitle
+        form.configure(requiresToken: requiresToken, enabled: enabled)
     }
 
     final class FocusButton: NSButton {
@@ -311,6 +382,8 @@ struct StableRotationControls: NSViewRepresentable {
         var cancel: (() -> Void)?
         var confirm: ((String) -> Void)?
         private var focused = false
+        private var requiresToken = true
+        private var enabled = true
 
         init() {
             super.init(frame: .zero)
@@ -331,18 +404,17 @@ struct StableRotationControls: NSViewRepresentable {
             cancelButton.target = self
             cancelButton.action = #selector(dismiss)
             confirmButton.bezelStyle = .rounded
-            confirmButton.keyEquivalent = "\r"
-            confirmButton.keyEquivalentModifierMask = []
             confirmButton.target = self
             confirmButton.action = #selector(submit)
             confirmButton.isEnabled = false
             cancelButton.traverse = { [weak self] backwards in
                 guard let self else { return }
-                self.moveFocus(to: backwards && self.confirmButton.isEnabled ? self.confirmButton : self.tokenField)
+                self.moveFocus(to: (!self.requiresToken || backwards) && self.confirmButton.isEnabled
+                                  ? self.confirmButton : (self.requiresToken ? self.tokenField : self.cancelButton))
             }
             confirmButton.traverse = { [weak self] backwards in
                 guard let self else { return }
-                self.moveFocus(to: backwards ? self.tokenField : self.cancelButton)
+                self.moveFocus(to: backwards && self.requiresToken ? self.tokenField : self.cancelButton)
             }
 
             let spacer = NSView()
@@ -357,8 +429,18 @@ struct StableRotationControls: NSViewRepresentable {
 
         required init?(coder: NSCoder) { nil }
 
+        func configure(requiresToken: Bool, enabled: Bool) {
+            self.requiresToken = requiresToken
+            self.enabled = enabled
+            tokenField.isHidden = !requiresToken
+            tokenField.isEnabled = enabled
+            cancelButton.isEnabled = enabled
+            confirmButton.isEnabled = enabled && (!requiresToken || !tokenField.stringValue.isEmpty)
+            connectKeyViews()
+        }
+
         func connectKeyViews() {
-            cancelButton.nextKeyView = tokenField
+            cancelButton.nextKeyView = requiresToken ? tokenField : confirmButton
             tokenField.nextKeyView = confirmButton
             confirmButton.nextKeyView = cancelButton
         }
@@ -403,7 +485,7 @@ struct StableRotationControls: NSViewRepresentable {
         }
 
         func controlTextDidChange(_ notification: Notification) {
-            confirmButton.isEnabled = !tokenField.stringValue.isEmpty
+            confirmButton.isEnabled = enabled && (!requiresToken || !tokenField.stringValue.isEmpty)
         }
 
         private func resetToken() {
@@ -419,7 +501,7 @@ struct StableRotationControls: NSViewRepresentable {
 
         @objc private func submit() {
             let token = tokenField.stringValue
-            guard !token.isEmpty else { return }
+            guard enabled, !requiresToken || !token.isEmpty else { return }
             resetToken()
             confirm?(token)
         }
