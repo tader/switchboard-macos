@@ -241,11 +241,18 @@ struct PublicSharingSettings: View {
         }
 
         return HStack(alignment: .top, spacing: 8) {
-            Link(destination: url) {
+            Button {
+                openURL(url)
+            } label: {
                 Text(url.absoluteString)
+                    .underline()
+                    .foregroundStyle(Color(nsColor: .linkColor))
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .buttonStyle(.plain)
+            .accessibilityRemoveTraits(.isButton)
+            .accessibilityAddTraits(.isLink)
             .onKeyPress(keys: [.space, .return], phases: .down) { _ in
                 openURL(url)
                 return .handled
