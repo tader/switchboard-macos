@@ -22,11 +22,18 @@ import Foundation
     private var ownerRetiring = false
     private var automaticAttempted = false
     private var rotationPending = false
+    @Published private(set) var rotationNeedsToken = false
+    private var settingsTaskRunning = false
+    @Published private(set) var settingsChange: StableSettingsChange?
+    @Published private(set) var settingsJournalUnreadable = false
+    var saveManagement: @Sendable (String, String) throws -> Void = { try GitHubToken.save($0, service: $1) }
+    var readManagement: @Sendable (String) throws -> String? = { try GitHubToken.read(service: $0) }
+    var removeCredential: @Sendable (String) throws -> Void = { try GitHubToken.remove(service: $0) }
     private var activeGeneration: String?
     private var recovery: Task<Void, Never>?
     private var legacyRecoveryRequested = false
     private let policy: ExperimentalPolicy
-    var waitingForExplicitStart: Bool { policy.waitingForStart }
+    var waitingForExplicitStart: Bool { policy.waitingForStart || (mode == .stable && reservation?.explicitStartRequired == true) }
     var eligibilitySaveFailed: Bool { policy.hasEligibilityRetry }
     func retryEligibility() { if urls != nil { policy.retryEligibility() } }
     var consentEpoch: UUID { policy.epoch }
@@ -75,8 +82,8 @@ import Foundation
 
     var canStart: Bool {
         policy.allowsActivation && recovery == nil && manager?.publicSharingIPC.capability?.modes.contains(mode) == true &&
-            !ownerRetiring && !busy && child == nil && !unconfirmedRetirement &&
-            (mode == .instant || (reservation != nil && !rotationPending))
+            !ownerRetiring && !busy && !settingsTaskRunning && child == nil && !unconfirmedRetirement &&
+            (mode == .instant || (reservation != nil && !rotationPending && !settingsJournalUnreadable && (settingsChange?.provision == nil || settingsChange?.version == reservation?.managementVersion)))
     }
 
     var needsHelper: Bool {
@@ -87,8 +94,19 @@ import Foundation
 
     var stableCleanupPending: Bool { rotationPending }
 
+    var canEditStable: Bool {
+        policy.allowsActivation && recovery == nil && !ownerRetiring && mode == .stable && reservation != nil &&
+            !busy && !settingsTaskRunning && !rotationPending && !settingsJournalUnreadable &&
+            manager?.publicSharingIPC.capability?.modes.contains(.stable) == true
+    }
+
+    var canReplaceStable: Bool {
+        canEditStable && !canStop && !unconfirmedRetirement && policy.record.launches.isEmpty &&
+            policy.record.ingressInstance == nil && !policy.record.ingressUnresolved && policy.record.ingressOwner == nil
+    }
+
     var canRotateStable: Bool {
-        policy.allowsActivation && recovery == nil && !ownerRetiring && mode == .stable && reservation != nil && !busy && !unconfirmedRetirement &&
+        policy.allowsActivation && recovery == nil && !ownerRetiring && mode == .stable && reservation != nil && !busy && !settingsTaskRunning && settingsChange == nil && !settingsJournalUnreadable && !unconfirmedRetirement &&
             manager?.publicSharingIPC.capability?.modes.contains(.stable) == true &&
             (child == nil || urls != nil || rotationPending)
     }
@@ -104,6 +122,224 @@ import Foundation
     }
 
     private var credentialService: String { "nl.tader.Switchboard.connector:" + (directory?.path ?? "") }
+
+    private func managementService(account: String, zone: String, version: UUID) -> String {
+        "nl.tader.Switchboard.cloudflare-management:" + (directory?.path ?? "") + ":\(account):\(zone):\(version)"
+    }
+
+    private func managementService(_ saved: CloudflareProvider.Reservation) -> String? {
+        saved.managementVersion.map { managementService(account: saved.account, zone: saved.zone, version: $0) }
+    }
+
+    private func connectorService(_ saved: CloudflareProvider.Reservation) -> String {
+        saved.connectorScoped == true ? credentialService + ":" + saved.tunnel : credentialService
+    }
+
+    func managementToken(for saved: CloudflareProvider.Reservation) async throws -> String? {
+        guard let service = managementService(saved) else { return nil }
+        let read = readManagement
+        do {
+            return try await Task.detached { try read(service) }.value
+        } catch {
+            throw ManagerError.invalid("Unlock Keychain and try again, or enter a Cloudflare token.")
+        }
+    }
+
+    private func stageCredential(_ token: String, service: String, connector: Bool = false) async throws {
+        let save = connector ? saveConnector : saveManagement
+        let read = connector ? readConnector : readManagement
+        do {
+            try await Task.detached {
+                try save(token, service)
+                guard try read(service) == token else { throw PublicSharingIPCError.interrupted }
+            }.value
+        } catch {
+            throw ManagerError.invalid("Could not verify the saved Cloudflare credential. Unlock Keychain and try again.")
+        }
+    }
+
+    private func discardCredential(_ service: String?) async throws {
+        guard let service else { return }
+        let remove = removeCredential
+        do {
+            try await Task.detached { try remove(service) }.value
+        } catch {
+            throw ManagerError.invalid("Unlock Keychain and retry Stable Link cleanup.")
+        }
+    }
+
+    private func writeReservation(_ value: CloudflareProvider.Reservation, in directory: URL) throws {
+        try JSONEncoder().encode(value).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
+        reservation = value
+    }
+
+    func verifyStableDraft(account: String, zone: String, provider: CloudflareProvider,
+                           expected: CloudflareProvider.Reservation?, epoch: UUID) async throws -> CloudflareProvider.Zone {
+        let instance = manager?.publicSharingIPC.capability?.instance
+        guard instance != nil else { throw PublicSharingIPCError.unavailable }
+        let scoped = provider.fenced {
+            try self.checkConsent(epoch, instance)
+            guard self.mode == .stable, self.reservation == expected else { throw PublicSharingIPCError.interrupted }
+        }
+        return try await scoped.verify(account: account, zone: zone)
+    }
+
+    var cleanupOwner: CloudflareProvider.Reservation? {
+        guard let change = settingsChange,
+              change.provision == nil || change.version == reservation?.managementVersion else { return nil }
+        return change.previous
+    }
+
+    func saveStableSettings(_ zone: CloudflareProvider.Zone, provider: CloudflareProvider,
+                            expected: CloudflareProvider.Reservation, epoch: UUID) async throws {
+        let replacing = expected.account != zone.account || expected.zone != zone.id
+        guard (replacing ? canReplaceStable : canEditStable),
+              let directory, expected.valid, reservation == expected, policy.epoch == epoch,
+              let instance = manager?.publicSharingIPC.capability?.instance else { throw PublicSharingIPCError.interrupted }
+        if let pending = settingsChange {
+            guard replacing, pending.previous == expected, pending.provision?.zone == zone.id,
+                  pending.provision?.account == zone.account, pending.provision?.domain == zone.domain else {
+                throw ManagerError.invalid("Finish the pending Stable Link change before making another change.")
+            }
+        }
+
+        let current = attempt
+        let provider = provider.fenced {
+            try self.checkConsent(epoch, instance)
+            guard self.attempt == current, self.mode == .stable, self.reservation == expected else {
+                throw PublicSharingIPCError.interrupted
+            }
+        }
+        settingsTaskRunning = true
+        busy = true
+        failure = nil
+        defer {
+            settingsTaskRunning = false
+            if status != "Stopping…" { busy = false }
+            objectWillChange.send()
+        }
+        let confirmed = try await provider.verify(account: zone.account, zone: zone.id)
+        guard confirmed.domain == zone.domain else {
+            throw ManagerError.invalid("The Cloudflare domain changed. Verify the destination again.")
+        }
+        let version = settingsChange?.version ?? UUID()
+        let service = managementService(account: zone.account, zone: zone.id, version: version)
+        if replacing {
+            guard let ingress = URL(string: expected.ingress) else { throw PublicSharingIPCError.interrupted }
+            let provision = settingsChange?.provision ?? StableProvision(zone: zone, ingress: ingress)
+            guard provision.matches(zone: zone, ingress: ingress) else { throw PublicSharingIPCError.interrupted }
+            let initial = try await manager?.sharingCommand("status")
+            try provider.authorization()
+            guard initial?.state == "off", initial?.urls == nil else {
+                throw ManagerError.invalid("Confirm that sharing is off before replacing the Stable Link.")
+            }
+            let change = StableSettingsChange(previous: expected, version: version, provision: provision, probe: nil)
+            try change.save(in: directory)
+            settingsChange = change
+            try await stageCredential(provider.token, service: service)
+            try provider.authorization()
+            let ca = directory.appendingPathComponent("origin-ca.pem")
+            let (candidate, connector) = try await provider.reserve(provision, ca: ca)
+            try await provider.verifyConfiguration(candidate, ca: ca)
+            guard candidate.tunnel != expected.tunnel, try await provider.ownedDNS(candidate) != nil else {
+                throw ManagerError.invalid("Verify the replacement tunnel and DNS record in Cloudflare.")
+            }
+            var saved = candidate
+            saved.managementVersion = version
+            saved.connectorScoped = true
+            saved.explicitStartRequired = true
+            try await stageCredential(connector, service: connectorService(saved), connector: true)
+            try provider.authorization()
+            let off = try await manager?.sharingCommand("status")
+            try provider.authorization()
+            guard off?.state == "off", off?.urls == nil else {
+                throw ManagerError.invalid("Confirm that sharing is off, then retry the pending replacement.")
+            }
+            try writeReservation(saved, in: directory)
+            status = "Ready to start"
+        } else {
+            try await provider.verifyManagementAccess(expected)
+            let probe = StableSettingsChange.Probe(name: "switchboard-check-\(version.uuidString.lowercased()).\(zone.domain)",
+                                                   marker: UUID().uuidString.lowercased(), recordID: nil)
+            var change = StableSettingsChange(previous: expected, version: version, provision: nil, probe: probe)
+            try change.save(in: directory)
+            settingsChange = change
+            do {
+                change.probe?.recordID = try await provider.createProbe(probe, zone: zone.id)
+                try change.save(in: directory)
+                settingsChange = change
+                try await provider.removeProbe(change.probe ?? probe, zone: zone.id)
+            } catch {
+                if (try? await provider.removeProbe(change.probe ?? probe, zone: zone.id)) != nil {
+                    try StableSettingsChange.finish(in: directory)
+                    settingsChange = nil
+                }
+                throw error
+            }
+            change.probe = nil
+            try change.save(in: directory)
+            settingsChange = change
+            try await stageCredential(provider.token, service: service)
+            try provider.authorization()
+            var saved = expected
+            saved.managementVersion = version
+            try writeReservation(saved, in: directory)
+            do {
+                try await discardCredential(managementService(expected))
+                try StableSettingsChange.finish(in: directory)
+                settingsChange = nil
+            } catch {
+                failure = "Cloudflare token updated. Finish Stable Link cleanup to remove the previous Keychain item."
+            }
+        }
+    }
+
+    func cleanupStableSettings(provider: CloudflareProvider?, expected: CloudflareProvider.Reservation) async throws {
+        guard canEditStable, var change = settingsChange, cleanupOwner == expected,
+              let directory, let saved = reservation,
+              let instance = manager?.publicSharingIPC.capability?.instance else { throw PublicSharingIPCError.interrupted }
+        let epoch = policy.epoch
+        let current = attempt
+        let fence = {
+            try self.checkConsent(epoch, instance)
+            guard self.attempt == current, self.reservation == saved else { throw PublicSharingIPCError.interrupted }
+        }
+        let provider = provider?.fenced(fence)
+        settingsTaskRunning = true
+        busy = true
+        defer {
+            settingsTaskRunning = false
+            if status != "Stopping…" { busy = false }
+            objectWillChange.send()
+        }
+        if let probe = change.probe {
+            guard let provider else { throw ManagerError.invalid("Enter a token with DNS Edit access for the temporary record.") }
+            _ = try await provider.verify(account: expected.account, zone: expected.zone)
+            try await provider.removeProbe(probe, zone: expected.zone)
+        }
+        if change.provision != nil {
+            if change.remoteRetired != true {
+                guard let provider, expected.tunnel != saved.tunnel else { throw PublicSharingIPCError.interrupted }
+                _ = try await provider.verify(account: expected.account, zone: expected.zone)
+                try await provider.retireReservation(expected, ca: directory.appendingPathComponent("origin-ca.pem"))
+                try fence()
+                change.remoteRetired = true
+                try change.save(in: directory)
+                settingsChange = change
+            }
+            try await discardCredential(connectorService(expected))
+        }
+        try fence()
+        if change.version == saved.managementVersion {
+            try await discardCredential(managementService(expected))
+        } else {
+            try await discardCredential(managementService(account: expected.account, zone: expected.zone, version: change.version))
+        }
+        try fence()
+        try StableSettingsChange.finish(in: directory)
+        settingsChange = nil
+        failure = nil
+    }
 
     func autostart(_ mode: PublicSharingMode) -> Bool {
         UserDefaults.standard.bool(forKey: preferencesKey + ":autostart:" + mode.rawValue)
@@ -137,6 +373,13 @@ import Foundation
         }
         if let directory {
             do {
+                settingsChange = try StableSettingsChange.load(from: directory)
+                settingsJournalUnreadable = false
+            } catch {
+                settingsJournalUnreadable = true
+                failure = "The Cloudflare settings journal needs local recovery."
+            }
+            do {
                 if let rotation = try StableRotation.load(from: directory) {
                     rotationPending = true
                     reservation = rotation.retained
@@ -147,11 +390,12 @@ import Foundation
                 failure = "The Stable Link rotation journal needs local recovery."
             }
         }
-        if policy.automaticEligible, autostart(mode), canStart { begin(zone: nil, provider: nil, explicit: false) }
+        if policy.automaticEligible, autostart(mode), canStart,
+           mode != .stable || reservation?.explicitStartRequired != true { begin(zone: nil, provider: nil, explicit: false) }
     }
 
     func select(_ destination: PublicSharingMode) async {
-        guard policy.enabled, !ownerRetiring, destination != mode else { return }
+        guard policy.enabled, !ownerRetiring, !settingsTaskRunning, destination != mode else { return }
         let consent = policy.epoch
         if canStop, !(await stop()) { return }
         guard policy.enabled, policy.epoch == consent else { return }
@@ -192,20 +436,23 @@ import Foundation
             var candidateGeneration: String?
             do {
                 let zone = try await provider.verify(account: reservation.account, zone: reservation.zone)
+                rotationNeedsToken = false
                 try checkConsent(consent, instance)
                 if var pending = try StableRotation.load(from: directory) {
                     try await reconcileRotation(&pending, in: directory, manager: manager)
+                    self.reservation = pending.retained
                     try await pending.finish(in: directory, provider: provider)
                     try checkConsent(consent, instance)
                     self.reservation = pending.retained
                     rotationPending = false
                     return
                 }
+                let ca = directory.appendingPathComponent("origin-ca.pem")
+                try await provider.verifyConfiguration(reservation, ca: ca)
                 let replacement = try provider.replacement(for: reservation, zone: zone)
                 var journal = StableRotation(old: reservation, replacement: replacement)
                 try journal.save(in: directory)
                 rotationPending = true
-                let ca = directory.appendingPathComponent("origin-ca.pem")
                 try await provider.setRoutes([reservation, replacement], ca: ca)
                 try checkConsent(consent, instance)
                 journal.replacement = try await provider.addDNS(replacement)
@@ -274,11 +521,12 @@ import Foundation
                                 urls = previousURLs
                             }
                         }
-                        try await pending.finish(in: directory, provider: provider)
                         self.reservation = pending.retained
+                        try await pending.finish(in: directory, provider: provider)
                         rotationPending = false
                     } catch { }
                 }
+                rotationNeedsToken = true
                 if rotationPending {
                     failure = "Stable Link change is incomplete. Use your Cloudflare API token to finish cleanup."
                 } else {
@@ -379,21 +627,28 @@ import Foundation
                             throw ManagerError.invalid("Resume Stable Link setup with the original account, zone and local endpoint.")
                         }
                         try provision.save(in: directory)
-                        let (saved, connector) = try await provider.reserve(provision, ca: ca)
+                        let (candidate, connector) = try await provider.reserve(provision, ca: ca)
                         try checkConsent(consent, instance)
-                        let save = saveConnector, service = credentialService
-                        try await Task.detached { try save(connector, service) }.value
-                        try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)
-                        reservation = saved
-                        try? StableProvision.finish(in: directory)
+                        var saved = candidate
+                        guard let version = UUID(uuidString: String(provision.name.dropFirst("switchboard-".count))) else {
+                            throw PublicSharingIPCError.interrupted
+                        }
+                        saved.managementVersion = version
+                        saved.connectorScoped = true
+                        saved.explicitStartRequired = true
+                        try await stageCredential(provider.token, service: managementService(account: zone.account, zone: zone.id, version: version))
+                        try await stageCredential(connector, service: connectorService(saved), connector: true)
+                        try checkConsent(consent, instance)
                         let off = try await manager.sharingCommand("stop")
                         try checkConsent(consent, instance)
                         guard off.state == "off", off.urls == nil else { throw PublicSharingIPCError.rejected }
                         policy.shutdownFinished(true)
+                        try writeReservation(saved, in: directory)
+                        try? StableProvision.finish(in: directory)
                         status = "Ready to start"
                         return
                     }
-                    let read = readConnector, service = credentialService
+                    let read = readConnector, service = reservation.map(connectorService) ?? credentialService
                     let saved = try await Task.detached { try read(service) }.value
                     try checkConsent(consent, instance)
                     guard let reservation, reservation.ingress == target, let connector = saved else {
@@ -446,7 +701,13 @@ import Foundation
                 activeGeneration = generation
                 urls = verified
                 status = "Online"
-                if explicit { policy.verifiedStart(epoch: consent) }
+                if explicit {
+                    if selected == .stable, var saved = reservation, saved.explicitStartRequired == true {
+                        saved.explicitStartRequired = nil
+                        try writeReservation(saved, in: directory)
+                    }
+                    policy.verifiedStart(epoch: consent)
+                }
                 monitor(owned: owned, origin: origin, mode: selected, generation: generation, attempt: current)
             } catch {
                 guard attempt == current else { return }

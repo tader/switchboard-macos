@@ -15,6 +15,11 @@ import Foundation
         let origin: String
         let ingress: String
 
+        var managementVersion: UUID? = nil
+        var connectorScoped: Bool? = nil
+        var explicitStartRequired: Bool? = nil
+        var tunnelName: String? = nil
+
         var valid: Bool {
             guard CloudflareProvider.identifier(zone), CloudflareProvider.identifier(account),
                   UUID(uuidString: tunnel) != nil,
@@ -93,7 +98,7 @@ import Foundation
             throw ManagerError.invalid("Cloudflare returned an invalid tunnel identifier.")
         }
         let route = Reservation(zone: provision.zone, account: provision.account, tunnel: tunnel.id,
-                                dnsRecord: "", origin: origin.absoluteString, ingress: provision.ingress)
+                                dnsRecord: "", origin: origin.absoluteString, ingress: provision.ingress, tunnelName: provision.name)
         try await setRoutes([route], ca: ca)
         let connector: String = try await request("GET", tunnels + "/" + tunnel.id + "/token")
         guard !connector.isEmpty, connector.utf8.count <= 2560,
@@ -117,7 +122,9 @@ import Foundation
         let label = "switchboard-" + UUID().uuidString.lowercased().prefix(12)
         let origin = try PublicSharingProof.origin("https://" + label + "." + zone.domain, mode: .stable)
         return Reservation(zone: old.zone, account: old.account, tunnel: old.tunnel,
-                           dnsRecord: "", origin: origin.absoluteString, ingress: old.ingress)
+                           dnsRecord: "", origin: origin.absoluteString, ingress: old.ingress,
+                           managementVersion: old.managementVersion, connectorScoped: old.connectorScoped,
+                           explicitStartRequired: old.explicitStartRequired, tunnelName: old.tunnelName)
     }
 
     func setRoutes(_ routes: [Reservation], ca: URL) async throws {
@@ -162,15 +169,134 @@ import Foundation
                 "proxied": true, "ttl": 1
             ])
         }
-        guard Self.identifier(record.id) else { throw ManagerError.invalid("Cloudflare returned an invalid DNS record identifier.") }
+        guard Self.identifier(record.id), record.name == host, record.type == "CNAME",
+              record.content == route.tunnel + ".cfargotunnel.com" else {
+            throw ManagerError.invalid("Cloudflare returned an unexpected Stable Link DNS record.")
+        }
         return Reservation(zone: route.zone, account: route.account, tunnel: route.tunnel, dnsRecord: record.id,
-                           origin: route.origin, ingress: route.ingress)
+                           origin: route.origin, ingress: route.ingress, managementVersion: route.managementVersion,
+                           connectorScoped: route.connectorScoped, explicitStartRequired: route.explicitStartRequired, tunnelName: route.tunnelName)
     }
 
     func retireDNS(_ route: Reservation) async throws {
         struct Deleted: Decodable { let id: String }
         if let owned = try await ownedDNS(route) {
             let _: Deleted = try await request("DELETE", "zones/\(route.zone)/dns_records/\(owned.id)")
+        }
+    }
+
+    func verifyManagementAccess(_ route: Reservation) async throws {
+        guard !route.dnsRecord.isEmpty, try await ownedDNS(route) != nil else {
+            throw ManagerError.invalid("The saved Stable Link DNS record is missing. Check it in Cloudflare.")
+        }
+        let connector: String = try await request("GET", "accounts/\(route.account)/cfd_tunnel/\(route.tunnel)/token")
+        guard !connector.isEmpty else { throw ManagerError.invalid("Cloudflare did not grant tunnel access.") }
+    }
+
+    private func probeRecord(_ probe: StableSettingsChange.Probe, zone: String) async throws -> DNSRecord? {
+        let records: [DNSRecord] = try await request("GET", "zones/\(zone)/dns_records?name=\(probe.name)&type=TXT")
+        let matches = records.filter { $0.name == probe.name }
+        guard matches.count <= 1 else { throw ManagerError.invalid("The temporary DNS record is ambiguous.") }
+        guard let record = matches.first else { return nil }
+        guard Self.identifier(record.id), record.type == "TXT",
+              record.content == probe.marker || record.content == "\"\(probe.marker)\"",
+              probe.recordID == nil || probe.recordID == record.id else {
+            throw ManagerError.invalid("The temporary DNS record has changed. Check it in Cloudflare.")
+        }
+        return record
+    }
+
+    func createProbe(_ probe: StableSettingsChange.Probe, zone: String) async throws -> String {
+        let record: DNSRecord
+        do {
+            record = try await request("POST", "zones/\(zone)/dns_records", [
+                "type": "TXT", "name": probe.name, "content": probe.marker, "ttl": 60
+            ])
+        } catch {
+            if let recovered = try await probeRecord(probe, zone: zone) { return recovered.id }
+            throw error
+        }
+        guard Self.identifier(record.id), record.name == probe.name, record.type == "TXT",
+              record.content == probe.marker || record.content == "\"\(probe.marker)\"" else {
+            throw ManagerError.invalid("Cloudflare returned an unexpected temporary DNS record.")
+        }
+        return record.id
+    }
+
+    func removeProbe(_ probe: StableSettingsChange.Probe, zone: String) async throws {
+        struct Deleted: Decodable { let id: String }
+        guard let record = try await probeRecord(probe, zone: zone) else { return }
+        do {
+            let removed: Deleted = try await request("DELETE", "zones/\(zone)/dns_records/\(record.id)")
+            guard removed.id == record.id else { throw ManagerError.invalid("Verify removal of the temporary DNS record.") }
+        } catch {
+            if try await probeRecord(probe, zone: zone) == nil { return }
+            throw error
+        }
+        guard try await probeRecord(probe, zone: zone) == nil else {
+            throw ManagerError.invalid("The temporary DNS record is still present. Finish cleanup before retrying.")
+        }
+    }
+
+    func verifyConfiguration(_ route: Reservation, alternate: [Reservation]? = nil, ca: URL) async throws {
+        struct Configuration: Decodable {
+            struct Rule: Decodable, Equatable {
+                struct Origin: Decodable, Equatable { let originServerName: String?; let caPool: String? }
+                let hostname: String?
+                let service: String
+                let originRequest: Origin?
+            }
+            struct Config: Decodable { let ingress: [Rule] }
+            let config: Config
+        }
+        let path = "accounts/\(route.account)/cfd_tunnel/\(route.tunnel)"
+        let configuration: Configuration = try await request("GET", path + "/configurations")
+        func rules(for routes: [Reservation]) throws -> [Configuration.Rule] {
+            var expected = try routes.map { route in
+                let origin = try PublicSharingProof.origin(route.origin, mode: .stable)
+                return Configuration.Rule(hostname: origin.host, service: route.ingress,
+                                          originRequest: .init(originServerName: SharingIdentity.serverName, caPool: ca.path))
+            }
+            expected.append(.init(hostname: nil, service: "http_status:404", originRequest: nil))
+            return expected
+        }
+        let current = configuration.config.ingress
+        guard try current == rules(for: [route]) || current == alternate.map(rules(for:)) else {
+            throw ManagerError.invalid("The Stable Link tunnel configuration differs from the saved route. Review it in Cloudflare.")
+        }
+    }
+
+    func retireReservation(_ route: Reservation, ca: URL) async throws {
+        struct Tunnel: Decodable { let id: String; let name: String; let deleted_at: String? }
+        let host = try PublicSharingProof.origin(route.origin, mode: .stable).host!
+        let name = String(host.split(separator: ".").first ?? "")
+        let path = "accounts/\(route.account)/cfd_tunnel/\(route.tunnel)"
+        let tunnel: Tunnel = try await request("GET", path)
+        guard !route.dnsRecord.isEmpty, tunnel.id == route.tunnel, name.hasPrefix("switchboard-"),
+              tunnel.name.hasPrefix("switchboard-"),
+              UUID(uuidString: String(tunnel.name.dropFirst("switchboard-".count))) != nil,
+              route.tunnelName.map({ $0 == tunnel.name }) ?? (name == tunnel.name || name.count == 24) else {
+            throw ManagerError.invalid("Confirm ownership of the previous tunnel in Cloudflare.")
+        }
+        if tunnel.deleted_at != nil {
+            try await retireDNS(route)
+            return
+        }
+        try await verifyConfiguration(route, ca: ca)
+        struct Connection: Decodable {}
+        let connections: [Connection] = try await request("GET", path + "/connections")
+        guard connections.isEmpty else {
+            throw ManagerError.invalid("The previous tunnel still has connections. Disconnect it and retry cleanup.")
+        }
+        try await retireDNS(route)
+        do {
+            let deleted: Tunnel = try await request("DELETE", path)
+            guard deleted.id == route.tunnel, deleted.deleted_at != nil else {
+                throw ManagerError.invalid("Check that the previous tunnel was deleted.")
+            }
+        } catch {
+            let current: Tunnel = try await request("GET", path)
+            guard current.id == route.tunnel, current.name == tunnel.name, current.deleted_at != nil else { throw error }
         }
     }
 

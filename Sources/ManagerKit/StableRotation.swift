@@ -47,7 +47,9 @@ struct StableRotation: Codable {
 
     @MainActor func finish(in directory: URL, provider: CloudflareProvider) async throws {
         guard intent == nil else { throw PublicSharingIPCError.interrupted }
-        try await provider.setRoutes([retained], ca: directory.appendingPathComponent("origin-ca.pem"))
+        let ca = directory.appendingPathComponent("origin-ca.pem")
+        try await provider.verifyConfiguration(retained, alternate: [old, replacement], ca: ca)
+        try await provider.setRoutes([retained], ca: ca)
         try await provider.retireDNS(retired)
         try provider.authorization()
         try JSONEncoder().encode(retained).write(to: directory.appendingPathComponent("stable.json"), options: .atomic)

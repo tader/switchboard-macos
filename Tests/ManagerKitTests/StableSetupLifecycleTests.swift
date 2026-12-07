@@ -35,6 +35,9 @@ final class StableSetupLifecycleTests: XCTestCase {
         let savedToken = TokenBox()
         session.saveConnector = { value, _ in savedToken.value = value }
         session.readConnector = { _ in savedToken.value }
+        let savedManagement = TokenBox()
+        session.saveManagement = { value, _ in savedManagement.value = value }
+        session.readManagement = { _ in savedManagement.value }
         session.installHelper = { _ in helper }
         manager.sharingProof = { _, _, _, _ in }
         manager.sharingDiscovery = { _ in }
@@ -85,7 +88,10 @@ final class StableSetupLifecycleTests: XCTestCase {
             case ("PUT", "configurations"): result = ["version": 1]
             case ("GET", "token"): result = "connector-fixture"
             case ("POST", "dns_records"):
-                result = ["id": String(repeating: "c", count: 32), "name": "fixture", "type": "CNAME", "content": "fixture"]
+                let body = try XCTUnwrap(request.httpBody)
+                var record = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                record["id"] = String(repeating: "c", count: 32)
+                result = record
             default: throw URLError(.badURL)
             }
             return (try JSONSerialization.data(withJSONObject: ["success": true, "result": result]),
@@ -100,6 +106,8 @@ final class StableSetupLifecycleTests: XCTestCase {
         XCTAssertEqual(session.status, "Ready to start")
         XCTAssertNil(session.urls)
         XCTAssertTrue(session.canStart)
+        XCTAssertEqual(savedManagement.value, "fixture")
+        XCTAssertEqual(savedToken.value, "connector-fixture")
 
         session.start()
         for _ in 0..<100 {

@@ -121,7 +121,7 @@ final class StableRotationFocusTests: XCTestCase {
         try XCTSkipUnless(app.isActive && window.isKeyWindow,
                           "Session blocker: the fixture app did not activate and obtain a key window. Unlock the macOS session and rerun.")
 
-        let triggerName = "Regenerate Stable Link"
+        let triggerName = "Regenerate Stable Link…"
         for openingKey in [nil, (" ", UInt16(49)), ("\r", UInt16(36))] {
             if let openingKey {
                 for _ in 0..<12 {
@@ -156,7 +156,7 @@ final class StableRotationFocusTests: XCTestCase {
             XCTAssertEqual(initial, "Cancel")
             let token = await control(named: "Cloudflare API token")
             XCTAssertEqual(token?.subrole, kAXSecureTextFieldSubrole as String)
-            let regenerate = await control(named: "Regenerate")
+            let regenerate = await control(named: "Regenerate Stable Link")
             XCTAssertEqual(regenerate?.enabled, false)
             try press("\t", keyCode: 48, in: sheet)
             try await Task.sleep(for: .milliseconds(100))
@@ -170,12 +170,12 @@ final class StableRotationFocusTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
             try press("x", keyCode: 7, in: sheet)
             try await Task.sleep(for: .milliseconds(100))
-            let enabled = await control(named: "Regenerate")
+            let enabled = await control(named: "Regenerate Stable Link")
             XCTAssertEqual(enabled?.enabled, true)
             try press("\t", keyCode: 48, in: sheet)
             try await Task.sleep(for: .milliseconds(100))
             let confirmFocus = await focusedLabel()
-            XCTAssertEqual(confirmFocus, "Regenerate")
+            XCTAssertEqual(confirmFocus, "Regenerate Stable Link")
             try press("\u{19}", keyCode: 48, modifiers: .shift, in: sheet)
             try await Task.sleep(for: .milliseconds(100))
             let backToToken = await focusedLabel()
