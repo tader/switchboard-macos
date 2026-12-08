@@ -44,8 +44,9 @@ public struct SettingsView: View {
             Picker("Settings pane", selection: $editor.pane) {
                 ForEach(editor.visiblePanes, id: \.self) { Text($0.rawValue).accessibilityLabel($0 == .sharing ? "Public Sharing, experimental" : $0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
-                // Remeasure the native picker's intrinsic width when its segments change.
-                .id(editor.visiblePanes).fixedSize(horizontal: true, vertical: false)
+                // Keep the focused native control mounted while giving every title its fitting width.
+                .frame(width: SettingsPaneLayout.fittingWidth(for: editor.visiblePanes))
+                .background(SettingsPaneLayout(panes: editor.visiblePanes).allowsHitTesting(false))
                 .focused($navigationFocused).padding(.horizontal, 24).padding(.top, 16)
             header.padding(24)
             Divider()

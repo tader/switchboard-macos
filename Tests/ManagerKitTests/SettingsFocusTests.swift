@@ -206,6 +206,53 @@ final class SettingsFocusTests: XCTestCase {
         }
     }
 
+    @MainActor func testPaneChangesPreserveActualPickerCheckboxAndPortResponders() async throws {
+        for width in [460, 560] {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let (root, manager, host, window) = try fixture()
+                let policy = manager.experimentalPolicy
+                defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+                policy.onDisable = { policy.shutdownStarted(); policy.shutdownFinished(true) }
+                policy.setEnabled(false)
+                window.setContentSize(NSSize(width: width, height: 700))
+                window.appearance = NSAppearance(named: appearance)
+                host.layoutSubtreeIfNeeded(); window.display()
+                try await pause()
+                for _ in 0..<3 {
+                    XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(panePicker(host))))
+                    let toggle = try XCTUnwrap(checkbox(host))
+                    toggle.performClick(nil)
+                    try await pause()
+                    XCTAssertTrue(policy.enabled)
+                    XCTAssertEqual(manager.settingsEditor.pane, .advanced)
+                    XCTAssertTrue(window.firstResponder === panePicker(host), "Opt-in must retain actual picker focus")
+                    XCTAssertTrue(window.makeFirstResponder(toggle))
+                    toggle.performClick(nil)
+                    try await pause()
+                    XCTAssertTrue(window.firstResponder === toggle, "Opt-out must retain actual checkbox focus")
+                    toggle.performClick(nil)
+                    try await pause()
+                    XCTAssertTrue(window.firstResponder === toggle, "Opt-in must not take focus from the checkbox")
+                    toggle.performClick(nil)
+                    try await pause()
+                }
+                manager.settingsEditor.portText = "80"
+                XCTAssertFalse(manager.settingsEditor.save(using: manager))
+                try await pause()
+                func portField(_ view: NSView) -> NSTextField? {
+                    if let field = view as? NSTextField, field.isEditable, field.stringValue == "80" { return field }
+                    return view.subviews.lazy.compactMap { portField($0) }.first
+                }
+                let field = try XCTUnwrap(portField(host))
+                XCTAssertTrue(window.makeFirstResponder(field))
+                let responder = try XCTUnwrap(window.firstResponder as? NSTextView)
+                try XCTUnwrap(checkbox(host)).performClick(nil)
+                try await pause()
+                XCTAssertTrue(window.firstResponder === responder, "Adding a pane must not take validation focus from Port")
+            }
+        }
+    }
+
     @MainActor private func pause() async throws { try await Task.sleep(for: .milliseconds(150)) }
 
     @MainActor private func checkbox(_ view: NSView) -> ExperimentalFeaturesToggle.Checkbox? {
