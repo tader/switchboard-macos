@@ -253,6 +253,40 @@ final class SettingsFocusTests: XCTestCase {
         }
     }
 
+    @MainActor func testAdvancedOnlyToggleKeepsStripCentered() async throws {
+        for width in [460, 560] {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let (root, manager, host, window) = try fixture()
+                let policy = manager.experimentalPolicy
+                defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+                policy.onDisable = { policy.shutdownStarted(); policy.shutdownFinished(true) }
+                policy.setEnabled(false)
+                window.setContentSize(NSSize(width: width, height: 700))
+                window.appearance = NSAppearance(named: appearance)
+                host.layoutSubtreeIfNeeded(); window.display()
+                try await pause()
+                XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(panePicker(host))))
+                let toggle = try XCTUnwrap(checkbox(host))
+                for _ in 0..<3 {
+                    for enabled in [true, false] {
+                        toggle.performClick(nil)
+                        XCTAssertEqual(policy.enabled, enabled)
+                        for delay in [35, 150] {
+                            try await Task.sleep(for: .milliseconds(delay))
+                            let picker = try XCTUnwrap(panePicker(host))
+                            let bounds = picker.convert(picker.bounds, to: host)
+                            XCTAssertEqual(bounds.midX, host.bounds.midX, accuracy: 1,
+                                           "The strip must stay centered after \(enabled ? "opt-in" : "opt-out") on Advanced")
+                            XCTAssertEqual(picker.segmentCount, enabled ? 3 : 2)
+                            XCTAssertEqual(manager.settingsEditor.pane, .advanced)
+                            XCTAssertTrue(window.firstResponder === picker)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor private func pause() async throws { try await Task.sleep(for: .milliseconds(150)) }
 
     @MainActor private func checkbox(_ view: NSView) -> ExperimentalFeaturesToggle.Checkbox? {

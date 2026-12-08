@@ -28,11 +28,18 @@ struct SettingsPaneLayout: NSViewRepresentable {
         guard context.coordinator.panes != panes else { return }
         context.coordinator.panes = panes
         DispatchQueue.main.async { [weak anchor] in
-            guard let window = anchor?.window, let content = window.contentView,
+            guard let anchor, let content = anchor.window?.contentView,
                   let picker = Self.picker(in: content) else { return }
+            content.layoutSubtreeIfNeeded()
+            // Fitting changes the native width but keeps the origin for the old
+            // width. Center the fitted strip in its SwiftUI allocation as well.
+            for segment in 0..<picker.segmentCount { picker.setWidth(0, forSegment: segment) }
             picker.invalidateIntrinsicContentSize()
             picker.sizeToFit()
-            window.contentView?.layoutSubtreeIfNeeded()
+            if let parent = picker.superview {
+                let center = parent.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), from: anchor)
+                picker.setFrameOrigin(NSPoint(x: center.x - picker.frame.width / 2, y: picker.frame.minY))
+            }
             picker.noteFocusRingMaskChanged()
         }
     }
