@@ -149,6 +149,63 @@ final class SettingsFocusTests: XCTestCase {
         }
     }
 
+    @MainActor func testOptInKeepsAdvancedPickerFocusInKeyWindow() async throws {
+        let app = NSApplication.shared
+        let (root, manager, host, window) = try fixture()
+        let policy = manager.experimentalPolicy
+        defer { window.close(); policy.onDisable = nil; try? FileManager.default.removeItem(at: root) }
+        policy.onDisable = { policy.shutdownStarted(); policy.shutdownFinished(true) }
+        policy.setEnabled(false)
+        let previousPolicy = app.activationPolicy()
+        defer { _ = app.setActivationPolicy(previousPolicy) }
+        _ = app.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
+        for _ in 0..<20 {
+            if app.isActive && window.isKeyWindow { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try XCTSkipUnless(app.isActive && window.isKeyWindow, "Opt-in focus geometry requires an active key Settings window.")
+        try await pause()
+        for width in [460, 560] {
+            window.setContentSize(NSSize(width: width, height: 700))
+            try await pause()
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                window.appearance = NSAppearance(named: appearance)
+                for iteration in 0..<3 {
+                    let before = try XCTUnwrap(panePicker(host))
+                    XCTAssertEqual(before.segmentCount, 2)
+                    XCTAssertTrue(window.makeFirstResponder(before))
+                    let twoPaneWidth = before.frame.width
+                    let toggle = try XCTUnwrap(checkbox(host))
+                    // Activate without transferring focus away from the reported focused-picker state.
+                    toggle.performClick(nil)
+                    try await pause()
+                    let expanded = try XCTUnwrap(panePicker(host))
+                    XCTAssertEqual(manager.settingsEditor.pane, .advanced)
+                    XCTAssertEqual(expanded.label(forSegment: expanded.selectedSegment), "Advanced")
+                    XCTAssertEqual(expanded.segmentCount, 3)
+                    XCTAssertGreaterThan(expanded.frame.width, twoPaneWidth)
+                    XCTAssertTrue(window.firstResponder === expanded, "Focus must follow Advanced into the new picker layout")
+                    if let path = ProcessInfo.processInfo.environment["SWITCHBOARD_UI_SNAPSHOT_DIR"] {
+                        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                        window.appearance?.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
+                        let directory = URL(fileURLWithPath: path)
+                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                        let name = "opt-in-focus-\(appearance == .aqua ? "light" : "dark")-\(iteration)-\(width).png"
+                        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(name))
+                    }
+                    toggle.performClick(nil)
+                    try await pause()
+                    let collapsed = try XCTUnwrap(panePicker(host))
+                    XCTAssertEqual(manager.settingsEditor.pane, .advanced)
+                    XCTAssertEqual(collapsed.segmentCount, 2)
+                    XCTAssertEqual(collapsed.frame.width, twoPaneWidth, accuracy: 1)
+                    XCTAssertTrue(window.firstResponder === collapsed, "Opt-out must also refresh the focused native picker")
+                }
+            }
+        }
+    }
+
     @MainActor private func pause() async throws { try await Task.sleep(for: .milliseconds(150)) }
 
     @MainActor private func checkbox(_ view: NSView) -> ExperimentalFeaturesToggle.Checkbox? {
