@@ -9,7 +9,8 @@ public struct SettingsView: View {
     private var advanced: Bool { editor.pane == .advanced }
     @FocusState private var focusedField: Settings.Field?
     @FocusState private var navigationFocused: Bool
-    @FocusState private var experimentalFocused: Bool
+    @State private var experimentalFocused = false
+    @State private var focusedExperimentalRequest = 0
     @State private var tokenExpanded = false
     @State private var pendingInstall: RuntimeRelease?
     @State private var confirmLockRecovery = false
@@ -17,6 +18,15 @@ public struct SettingsView: View {
     @State private var tokenConfigured: Bool?
     @State private var tokenBusy = false
     @State private var tokenMessage: String?
+
+    private struct ExperimentalFocusRequest: Hashable {
+        var generation: Int
+        var canFocus: Bool
+    }
+    private var experimentalFocusRequest: ExperimentalFocusRequest {
+        .init(generation: editor.experimentalOpenRequested,
+              canFocus: model.experimentalPolicy.enabled || model.experimentalPolicy.canEnable)
+    }
 
     private var tokenStatus: @Sendable () async throws -> Bool = { try await Task.detached { try GitHubToken.exists() }.value }
     public init(model: Manager, appUpdater: AppUpdater? = nil) {
@@ -33,7 +43,11 @@ public struct SettingsView: View {
         VStack(spacing: 0) {
             Picker("Settings pane", selection: $editor.pane) {
                 ForEach(editor.visiblePanes, id: \.self) { Text($0.rawValue).accessibilityLabel($0 == .sharing ? "Public Sharing, experimental" : $0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().focused($navigationFocused).padding(.horizontal, 24).padding(.top, 16)
+            }.pickerStyle(.segmented).labelsHidden()
+                // Keep the focused native control mounted while giving every title its fitting width.
+                .frame(width: SettingsPaneLayout.fittingWidth(for: editor.visiblePanes))
+                .background(SettingsPaneLayout(panes: editor.visiblePanes).allowsHitTesting(false))
+                .focused($navigationFocused).padding(.horizontal, 24).padding(.top, 16)
             header.padding(24)
             Divider()
             ScrollViewReader { proxy in
@@ -45,15 +59,23 @@ public struct SettingsView: View {
                         }
                         if model.working { progress }
                         switch editor.pane {
-                        case .advanced: advancedSettings
+                        case .advanced:
+                            advancedSettings.task(id: experimentalFocusRequest) {
+                                let request = editor.experimentalOpenRequested
+                                guard request > focusedExperimentalRequest, experimentalFocusRequest.canFocus else { return }
+                                navigationFocused = false; focusedField = nil; experimentalFocused = false
+                                proxy.scrollTo("experimental-features", anchor: .top)
+                                // Wait for the destination to mount and the toggle to become enabled after shutdown.
+                                await Task.yield()
+                                guard !Task.isCancelled, editor.pane == .advanced,
+                                      editor.experimentalOpenRequested == request, experimentalFocusRequest.canFocus else { return }
+                                experimentalFocused = true
+                                focusedExperimentalRequest = request
+                            }
                         case .general: generalSettings
                         case .sharing: if model.experimentalFeaturesEnabled { PublicSharingSettings(session: model.sharingSession) }
                         }
                     }.padding(24).frame(maxWidth: 660, alignment: .leading).frame(maxWidth: .infinity)
-                }
-                .onChange(of: editor.experimentalOpenRequested) { _, _ in
-                    proxy.scrollTo("experimental-features", anchor: .top)
-                    navigationFocused = false; focusedField = nil; experimentalFocused = true
                 }
                 .onChange(of: editor.validationAttempt) { _, _ in
                     if let field = editor.firstInvalidField { navigationFocused = false; proxy.scrollTo(field, anchor: .center); focusedField = field }
@@ -76,10 +98,16 @@ public struct SettingsView: View {
         }.frame(minWidth: 420).background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.checkReleases(); refreshTokenStatus(); navigationFocused = true }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshLoginStatus() }
-        .onChange(of: editor.pane) { _, pane in
-            if pane == .advanced, let field = editor.firstInvalidField { navigationFocused = false; focusedField = field }
-            else if pane == .advanced && editor.experimentalOpenRequested > 0 && !model.experimentalFeaturesEnabled {
-                navigationFocused = false; focusedField = nil; experimentalFocused = true
+        .onChange(of: editor.pane) { previous, pane in
+            if previous == .advanced && pane != .advanced {
+                // Leaving the destination abandons even a request waiting for shutdown.
+                focusedExperimentalRequest = editor.experimentalOpenRequested
+                experimentalFocused = false
+            }
+            if pane == .advanced && editor.experimentalOpenRequested > focusedExperimentalRequest {
+                navigationFocused = false; focusedField = nil
+            } else if pane == .advanced, let field = editor.firstInvalidField {
+                navigationFocused = false; focusedField = field
             } else { navigationFocused = true }
             announce(pane.rawValue + " settings")
         }
