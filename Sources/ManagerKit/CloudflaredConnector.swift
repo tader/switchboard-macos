@@ -39,9 +39,19 @@ import Darwin
     private let output = Pipe()
     private let directory: URL
     private var buffer = Data()
+    private var outputTask: Task<Void, Never>?
+    private var outputEnded = false
+    private var processEnded = false
+    private var exitDelivered = false
+    private let instant: Bool
     private var ownership = ConnectorOwnership()
     private(set) var origin: URL?
     private(set) var invalidAnnouncement = false
+    private(set) var rateLimited = false
+    var hasExitDetails: Bool { processEnded && outputEnded }
+    var failureMessage: String? {
+        rateLimited ? "Cloudflare is limiting new Instant Link requests. Wait a few minutes, then try Start again." : nil
+    }
     var onExit: (() -> Void)?
     var isRunning: Bool {
         process.isRunning || ownership.connector.map { !$0.exited } == true
@@ -49,6 +59,7 @@ import Darwin
 
     init(helper: URL, directory: URL, ingress: URL, ca: URL, token: String? = nil) throws {
         self.directory = directory
+        instant = token == nil
         let config = directory.appendingPathComponent("config.yml")
         try "{}\n".write(to: config, atomically: true, encoding: .utf8)
         var arguments = ["tunnel", "--config", config.path, "--no-autoupdate", "--output", "json", "--metrics", "127.0.0.1:0"]
@@ -70,17 +81,31 @@ import Darwin
         process.standardInput = lease
         process.standardOutput = output
         process.standardError = output
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        output.fileHandleForReading.readabilityHandler = { handle in
             let bytes = handle.availableData
-            if bytes.isEmpty { handle.readabilityHandler = nil; return }
-            Task { @MainActor [weak self] in self?.consume(bytes) }
+            if bytes.isEmpty {
+                handle.readabilityHandler = nil
+                continuation.finish()
+            } else {
+                continuation.yield(bytes)
+            }
+        }
+        outputTask = Task { @MainActor [weak self] in
+            for await bytes in stream { self?.consume(bytes) }
+            guard let self, !Task.isCancelled else { return }
+            // CLI failures can be plain text, without a final newline, even
+            // when structured logging is selected.
+            if !self.buffer.isEmpty { self.consume(Data([10])) }
+            self.outputEnded = true
+            self.deliverExit()
         }
         process.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.output.fileHandleForReading.readabilityHandler = nil
+                self.processEnded = true
                 // Ownership evidence remains until both processes are observed exited.
-                self.onExit?()
+                self.deliverExit()
             }
         }
         try ownership.save(directory)
@@ -113,6 +138,11 @@ import Darwin
         while let end = buffer.firstIndex(of: 10) {
             let line = Data(buffer.prefix(upTo: end))
             buffer.removeSubrange(...end)
+            if instant, String(decoding: line, as: UTF8.self).range(
+                of: #"^quick tunnel provisioning failed with status 429(?::|$)"#,
+                options: .regularExpression) != nil {
+                rateLimited = true
+            }
             guard let log = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let message = log["message"] as? String,
                   let candidate = Self.announcement(message) else { continue }
@@ -127,6 +157,12 @@ import Darwin
             invalidAnnouncement = true
             buffer.removeAll()
         }
+    }
+
+    private func deliverExit() {
+        guard processEnded, outputEnded, !exitDelivered else { return }
+        exitDelivered = true
+        onExit?()
     }
 
     static func announcement(_ message: String) -> String? {
@@ -153,6 +189,7 @@ import Darwin
     }
 
     deinit {
+        outputTask?.cancel()
         try? lease.fileHandleForWriting.close()
     }
 }

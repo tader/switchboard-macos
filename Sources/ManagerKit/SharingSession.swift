@@ -400,6 +400,7 @@ import Foundation
         if canStop, !(await stop()) { return }
         guard policy.enabled, policy.epoch == consent else { return }
         mode = destination
+        failure = nil
         UserDefaults.standard.set(mode.rawValue, forKey: preferencesKey + ":mode")
     }
 
@@ -666,12 +667,12 @@ import Foundation
                 status = "Waiting for public address…"
                 var origin = stableOrigin
                 for _ in 0..<150 {
-                    if origin != nil || !owned.isRunning || owned.invalidAnnouncement { break }
+                    if origin != nil || owned.hasExitDetails || owned.invalidAnnouncement { break }
                     origin = owned.origin
                     if origin == nil { try await Task.sleep(for: .milliseconds(200)) }
                 }
                 guard let origin, owned.isRunning, !owned.invalidAnnouncement else {
-                    throw ManagerError.invalid("The Cloudflare helper did not announce a valid address.")
+                    throw ManagerError.invalid(owned.failureMessage ?? "The Cloudflare helper did not announce a valid address.")
                 }
                 if selected == .instant {
                     let digest = SHA256.hash(data: Data(origin.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -835,7 +836,12 @@ import Foundation
         child = owned
         owned.onExit = { [weak self, weak owned] in
             guard let self, let owned, self.child === owned, self.attempt == current else { return }
-            Task { _ = await self.stop(); self.failure = "The Cloudflare helper exited." }
+            let message = owned.failureMessage ?? "The Cloudflare helper exited."
+            Task {
+                guard self.child === owned, self.attempt == current else { return }
+                _ = await self.stop()
+                self.failure = message
+            }
         }
     }
 
