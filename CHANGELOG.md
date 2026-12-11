@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.10.0...switchboard-macos-v0.10.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* explain Instant Link provisioning rate limits ([#34](https://github.com/tader/switchboard-macos/issues/34)) ([dba8965](https://github.com/tader/switchboard-macos/commit/dba896565902cdd46c2b0be42422d7b1ba96113d))
+
 ## [0.10.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.3...switchboard-macos-v0.10.0) (2026-12-07)
 
 
