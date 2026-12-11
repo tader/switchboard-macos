@@ -3,6 +3,17 @@ import XCTest
 @testable import ManagerKit
 
 final class PublicSharingClipboardTests: XCTestCase {
+    @MainActor func testLongSavedStableAddressCopiesTheCompleteHTTPSOrigin() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let label = String(repeating: "a", count: 63)
+        let savedOrigin = "https://switchboard.\(label).\(label).example.com"
+        let url = try PublicSharingProof.origin(savedOrigin, mode: .stable)
+
+        XCTAssertTrue(PublicSharingSettings.copy(url.absoluteString, to: board))
+        XCTAssertEqual(board.string(forType: .string), savedOrigin)
+    }
+
     @MainActor func testEveryVerifiedEndpointWritesItsFullValueToNativePasteboard() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

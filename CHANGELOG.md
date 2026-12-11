@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.10.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.3...switchboard-macos-v0.10.0) (2026-12-07)
+
+
+### Features
+
+* edit Cloudflare settings and regenerate Stable Link on macOS ([b321b77](https://github.com/tader/switchboard-macos/commit/b321b774578ba03170b3ad919559944c53f6cde6))
+
+## [0.9.3](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.2...switchboard-macos-v0.9.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* make macOS public sharing URLs clickable ([9355f3c](https://github.com/tader/switchboard-macos/commit/9355f3cd357872a39181ec805492a260044df5cb))
+
+## [0.9.2](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.1...switchboard-macos-v0.9.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* credit MacRemote in Public Sharing settings ([98f065f](https://github.com/tader/switchboard-macos/commit/98f065f9a88c727ed71a5797e7585c2af464ffb8))
+
+## [0.9.1](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.9.0...switchboard-macos-v0.9.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* make Instant and Stable Links reach Online ([f299df6](https://github.com/tader/switchboard-macos/commit/f299df6cdce5db869be6b29be333faddf105dac0))
+* make Instant and Stable Links reach Online ([dd6cff5](https://github.com/tader/switchboard-macos/commit/dd6cff517d586797c71b4ddf7c2c83fbe2455a89))
+
 ## [0.9.0](https://github.com/tader/switchboard-macos/compare/switchboard-macos-v0.8.1...switchboard-macos-v0.9.0) (2026-12-02)
 
 

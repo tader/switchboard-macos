@@ -54,7 +54,49 @@ private final class ProofURLProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
+private final class DoHURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var replies: [String] = []
+    nonisolated(unsafe) static var queries = 0
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "cloudflare-dns.com" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.queries += 1
+        guard !Self.replies.isEmpty else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let body = Self.replies.removeFirst()
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
+            httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 final class PublicSharingProofTests: XCTestCase {
+    func testPublicationWaitsForCloudflareResolverAnswer() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DoHURLProtocol.self]
+        let origin = URL(string: "https://fresh.trycloudflare.com")!
+        DoHURLProtocol.queries = 0
+        DoHURLProtocol.replies = [#"{"Status":3}"#, #"{"Status":3}"#,
+                                  #"{"Status":0,"Answer":[{"type":1,"data":"104.16.230.132"}]}"#]
+        try await PublicSharingProof.awaitPublication(origin: origin, timeout: 10, configuration: configuration)
+        XCTAssertEqual(DoHURLProtocol.queries, 3)
+
+        // An unreachable resolver must not delay verification.
+        DoHURLProtocol.queries = 0
+        DoHURLProtocol.replies = []
+        let start = Date()
+        try await PublicSharingProof.awaitPublication(origin: origin, timeout: 10, configuration: configuration)
+        XCTAssertEqual(DoHURLProtocol.queries, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
     private static func verify(_ scenario: String, expiresIn: TimeInterval = 30) async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ProofURLProtocol.self]
@@ -161,6 +203,7 @@ final class PublicSharingProofTests: XCTestCase {
             config.protocolClasses = [ProofURLProtocol.self]
             try await PublicSharingProof.verifyDiscovery(origin: origin, configuration: config)
         }
+        manager.sharingPublication = { _, _ in }
         manager.accountCommandWriter = { [weak self] command in
             guard let self, let payload = command["payload"] as? [String: Any],
                   let id = command["requestId"] as? String,
